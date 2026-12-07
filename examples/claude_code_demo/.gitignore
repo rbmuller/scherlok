@@ -1,2 +1,3 @@
 demo.duckdb
 demo.duckdb.wal
+dbt_internal_packages/
