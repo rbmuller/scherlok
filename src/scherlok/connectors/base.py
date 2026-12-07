@@ -25,6 +25,7 @@ _KEY_ROWS = "key_rows"
 _UNMATCHED_KEYS = "unmatched_keys"
 _SUM_ALIAS = "sum_{}"
 _LATEST_ALIAS = "latest"
+TABLE_STATS_CHUNK_SIZE = 50
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,18 @@ class BaseConnector(ABC):
         min, max): the profile store would keep a plain-text copy of it.
         """
         ...
+
+    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+        """Return aggregate statistics for every named column in ``table``.
+
+        The default preserves compatibility for connectors without a batched
+        implementation. Connectors may override this to run one query per
+        chunk of columns.
+        """
+        return {
+            column["name"]: self.get_column_stats(table, column["name"])
+            for column in columns
+        }
 
     @abstractmethod
     def get_last_modified(self, table: str) -> datetime | None:

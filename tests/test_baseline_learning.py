@@ -74,6 +74,9 @@ class FakeConnector:
     def get_column_stats(self, table, column):
         return {"mean": None, "stddev": None, "null_count": 0, "distinct_count": 100}
 
+    def get_table_stats(self, table, columns):
+        return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
+
     def get_last_modified(self, table):
         return None  # no freshness signal, so only volume can move
 

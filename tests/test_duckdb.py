@@ -12,6 +12,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+class _CountingConnection:
+    def __init__(self, connection):
+        self.connection = connection
+        self.queries = []
+
+    def execute(self, sql, *args):
+        self.queries.append(sql)
+        return self.connection.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self.connection, name)
+
+
 @pytest.fixture()
 def connector():
     from scherlok.connectors.duckdb import DuckDBConnector
@@ -135,6 +148,56 @@ def test_get_column_stats_returns_no_column_values(connector):
     assert score_stats.keys().isdisjoint(RAW_VALUE_KEYS)
     for value in (sentinel, "424242.125", "868686.375"):
         assert value not in repr(email_stats) + repr(score_stats)
+
+
+def test_get_table_stats_preserves_profiles_with_one_query(tmp_path):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    connector._conn = duckdb.connect(str(tmp_path / "profiles.duckdb"))
+    connector._conn.execute("CREATE TABLE measurements (email VARCHAR, value DOUBLE)")
+    connector._conn.execute(
+        "INSERT INTO measurements VALUES "
+        "('a@example.invalid', 1.0), ('a@example.invalid', 2.0), "
+        "('b@example.invalid', 2.0), (NULL, NULL)"
+    )
+    columns = connector.get_columns("measurements")
+    counted = _CountingConnection(connector._conn)
+    connector._conn = counted
+
+    stats = connector.get_table_stats("measurements", columns)
+
+    assert stats == {
+        "email": {"null_count": 1, "distinct_count": 2, "mean": None, "stddev": None},
+        "value": {
+            "null_count": 1,
+            "distinct_count": 2,
+            "mean": pytest.approx(5 / 3),
+            "stddev": pytest.approx(1 / (3**0.5)),
+        },
+    }
+    assert len(counted.queries) == 1
+    connector.close()
+
+
+def test_get_table_stats_chunks_wide_tables(connector):
+    columns_sql = ", ".join(f'"column_{index}" INTEGER' for index in range(51))
+    values_sql = ", ".join("1" for _ in range(51))
+    connector._conn.execute(f"CREATE TABLE wide ({columns_sql})")
+    connector._conn.execute(f"INSERT INTO wide VALUES ({values_sql})")
+    columns = connector.get_columns("wide")
+    counted = _CountingConnection(connector._conn)
+    connector._conn = counted
+
+    stats = connector.get_table_stats("wide", columns)
+
+    assert len(stats) == 51
+    assert all(item == {"null_count": 0, "distinct_count": 1, "mean": 1.0, "stddev": None}
+               for item in stats.values())
+    assert len(counted.queries) == 2
+    connector.close()
 
 
 def test_get_last_modified_returns_none(connector):

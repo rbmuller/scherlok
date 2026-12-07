@@ -1,9 +1,15 @@
 """BigQuery connector using google-cloud-bigquery."""
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from scherlok.connectors.base import TABLE_NAME_SEPARATOR, BaseConnector, RelationNamespace
+from scherlok.connectors.base import (
+    TABLE_NAME_SEPARATOR,
+    TABLE_STATS_CHUNK_SIZE,
+    BaseConnector,
+    RelationNamespace,
+)
 
 _BACKSLASH = "\\"
 _BACKTICK = "`"
@@ -12,6 +18,7 @@ _SINGLE_QUOTE = "'"
 # Metadata of the connection's dataset, read by `get_columns` and `get_last_modified`.
 _COLUMNS_VIEW = "INFORMATION_SCHEMA.COLUMNS"
 _TABLES_METADATA = "__TABLES__"
+NUMERIC_DATA_TYPES = {"INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC"}
 
 
 def _escape(text: str, quote: str) -> str:
@@ -224,6 +231,54 @@ class BigQueryConnector(BaseConnector):
             stats["mean"] = stats["stddev"] = None
 
         return stats
+
+    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+        """Calculate statistics in one billed query per chunk of columns."""
+        result: dict[str, dict] = {}
+        fqn = self._quote_dataset_table(table)
+
+        for start in range(0, len(columns), TABLE_STATS_CHUNK_SIZE):
+            chunk = columns[start : start + TABLE_STATS_CHUNK_SIZE]
+            aggregates: list[str] = []
+            aliases: list[tuple[str, str, str, str | None, str | None]] = []
+
+            for index, column in enumerate(chunk):
+                name = column["name"]
+                quoted_column = self._quote_identifier(name)
+                null_alias = f"null_count_{index}"
+                distinct_alias = f"distinct_count_{index}"
+                aggregates.extend(
+                    [
+                        f"COUNTIF({quoted_column} IS NULL) AS {null_alias}",
+                        f"COUNT(DISTINCT {quoted_column}) AS {distinct_alias}",
+                    ]
+                )
+                mean_alias = stddev_alias = None
+                data_type = str(column.get("type", "")).strip().upper()
+                if data_type in NUMERIC_DATA_TYPES:
+                    mean_alias = f"mean_{index}"
+                    stddev_alias = f"stddev_{index}"
+                    aggregates.extend(
+                        [
+                            f"AVG(CAST({quoted_column} AS FLOAT64)) AS {mean_alias}",
+                            f"STDDEV(CAST({quoted_column} AS FLOAT64)) AS {stddev_alias}",
+                        ]
+                    )
+                aliases.append((name, null_alias, distinct_alias, mean_alias, stddev_alias))
+
+            rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
+            row = rows[0] if rows else {}
+            for name, null_alias, distinct_alias, mean_alias, stddev_alias in aliases:
+                mean = row.get(mean_alias) if mean_alias else None
+                stddev = row.get(stddev_alias) if stddev_alias else None
+                result[name] = {
+                    "null_count": int(row.get(null_alias) or 0),
+                    "distinct_count": int(row.get(distinct_alias) or 0),
+                    "mean": float(mean) if mean is not None else None,
+                    "stddev": float(stddev) if stddev is not None else None,
+                }
+
+        return result
 
     def get_last_modified(self, table: str) -> datetime | None:
         """Return last modification time from __TABLES__ metadata."""

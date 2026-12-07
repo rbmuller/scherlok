@@ -80,6 +80,58 @@ class TestBigQueryConnector:
             assert "GROUP BY" not in sql
 
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_preserves_values_and_batches_columns(self, mock_query):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        mock_query.return_value = [
+            {
+                "null_count_0": 1,
+                "distinct_count_0": 2,
+                "null_count_1": 0,
+                "distinct_count_1": 2,
+                "mean_1": 5 / 3,
+                "stddev_1": 0.577350269,
+            }
+        ]
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+        columns = [
+            {"name": "email", "type": "STRING"},
+            {"name": "score", "type": "FLOAT64"},
+        ]
+
+        stats = c.get_table_stats("users", columns)
+
+        assert stats == {
+            "email": {"null_count": 1, "distinct_count": 2, "mean": None, "stddev": None},
+            "score": {
+                "null_count": 0,
+                "distinct_count": 2,
+                "mean": pytest.approx(5 / 3),
+                "stddev": pytest.approx(0.577350269),
+            },
+        }
+        assert mock_query.call_count == 1
+        sql = mock_query.call_args.args[0]
+        assert "COUNTIF(`email` IS NULL)" in sql
+        assert "AVG(CAST(`score` AS FLOAT64))" in sql
+        assert "AVG(CAST(`email` AS FLOAT64))" not in sql
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_chunks_wide_tables(self, mock_query):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        mock_query.return_value = [{}]
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+        columns = [{"name": f"column_{index}", "type": "INT64"} for index in range(51)]
+
+        stats = c.get_table_stats("wide", columns)
+
+        assert len(stats) == 51
+        assert mock_query.call_count == 2
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_last_modified(self, mock_query):
         from scherlok.connectors.bigquery import BigQueryConnector
 

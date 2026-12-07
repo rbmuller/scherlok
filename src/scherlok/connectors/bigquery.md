@@ -63,11 +63,9 @@ BigQuery charges by bytes scanned. **An `investigate` run is not free** — know
 | `SELECT COUNT(*) AS cnt FROM <fqn>` | full table scan | **Yes — scans all rows** |
 | Schema metadata | `INFORMATION_SCHEMA.COLUMNS` | No (metadata) |
 | Last-modified | `__TABLES__` metadata | No |
-| Per column: `COUNTIF(... IS NULL)`, `COUNT(DISTINCT ...)` | scans that column | **Yes** |
-| Per column: `AVG`, `STDDEV` | scans that column | **Yes** |
-| Per column: the `COUNT(*)` above again, for the NULL rate | same as the row count | **Yes** |
+| Per chunk of up to 50 columns: `COUNTIF(... IS NULL)`, `COUNT(DISTINCT ...)`, `AVG`, `STDDEV` for numeric columns | scans those columns | **Yes** |
 
-For **T** monitored tables averaging **C** columns each: ~`T + 3·T·C` billed scans per `investigate` / `watch`. T is every table of the dataset unless `scherlok connect --table` names some. A 10-table dataset with 100-column-wide tables ≈ 3,010 queries. Most are tiny because they read a single column, but plan accordingly.
+For **T** monitored tables averaging **C** columns each, the billed query count is about `T + T·ceil(C/50)`: one row-count query per table and one distribution query per 50-column chunk. The schema and last-modified metadata queries are not billed scans. T is every table of the dataset unless `scherlok connect --table` names some. A 10-table dataset with 100-column-wide tables is about 30 billed queries, plus metadata queries, rather than 3,010 per-column scans.
 
 **Recommendations for production:**
 
