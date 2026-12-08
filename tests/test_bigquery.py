@@ -1,11 +1,23 @@
 """Tests for the BigQuery connector using mocks."""
 
+import sys
 from datetime import datetime, timezone
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from scherlok.store.sqlite import RAW_VALUE_KEYS
+
+
+def _install_bigquery_bad_request(monkeypatch):
+    class BadRequestError(Exception):
+        pass
+
+    exceptions = ModuleType("google.api_core.exceptions")
+    setattr(exceptions, "BadRequest", BadRequestError)
+    monkeypatch.setitem(sys.modules, "google.api_core.exceptions", exceptions)
+    return BadRequestError
 
 
 class TestBigQueryConnector:
@@ -60,6 +72,19 @@ class TestBigQueryConnector:
         c._client = MagicMock()
         stats = c.get_column_stats("users", "score")
         assert stats == {"null_count": 10, "distinct_count": 90, "mean": 42.5, "stddev": 8.3}
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_column_stats_reraises_transient_query_errors(self, mock_query):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        mock_query.side_effect = RuntimeError("rate limit")
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        with pytest.raises(RuntimeError, match="rate limit"):
+            c.get_column_stats("users", "score")
+
+        assert mock_query.call_count == 1
 
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_column_stats_queries_no_column_values(self, mock_query):
@@ -169,13 +194,65 @@ class TestBigQueryConnector:
         ) in sql
 
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
-    def test_get_table_stats_keeps_neighbor_columns_when_a_batch_aggregate_fails(self, mock_query):
+    def test_get_table_stats_normalizes_parameterized_types(self, mock_query):
         from scherlok.connectors.bigquery import BigQueryConnector
 
+        mock_query.return_value = [
+            {
+                "null_count_0": 0,
+                "distinct_count_0": 2,
+                "mean_0": 4.5,
+                "stddev_0": 1.5,
+                "null_count_1": 0,
+                "distinct_count_1": 2,
+                "mean_1": 2.5,
+                "stddev_1": 0.5,
+                "invalid_numeric_count_1": 0,
+            }
+        ]
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        stats = c.get_table_stats(
+            "users",
+            [
+                {"name": "amount", "type": "NUMERIC(10, 2)"},
+                {"name": "numeric_text", "type": "STRING(255)"},
+            ],
+        )
+
+        assert stats["amount"]["mean"] == 4.5
+        assert stats["amount"]["stddev"] == 1.5
+        assert stats["numeric_text"]["mean"] == 2.5
+        assert stats["numeric_text"]["stddev"] == 0.5
+        sql = mock_query.call_args.args[0]
+        assert "AVG(CAST(`amount` AS FLOAT64)) AS mean_0" in sql
+        assert "AVG(SAFE_CAST(`numeric_text` AS FLOAT64)) AS mean_1" in sql
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_reraises_transient_batch_errors(self, mock_query):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        mock_query.side_effect = RuntimeError("service unavailable")
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        with pytest.raises(RuntimeError, match="service unavailable"):
+            c.get_table_stats("users", [{"name": "amount", "type": "FLOAT64"}])
+
+        assert mock_query.call_count == 1
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_keeps_neighbor_columns_when_a_batch_aggregate_fails(
+        self, mock_query, monkeypatch
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        bad_request_error = _install_bigquery_bad_request(monkeypatch)
         mock_query.side_effect = [
-            ArithmeticError("AVG overflow"),
+            bad_request_error("unsupported aggregate"),
             [{"null_count": 1, "distinct_count": 3}],
-            ArithmeticError("AVG overflow"),
+            bad_request_error("unsupported aggregate"),
             [{"null_count": 0, "distinct_count": 2}],
             [{"mean": 3.0, "stddev": 1.0}],
         ]
@@ -211,21 +288,23 @@ class TestBigQueryConnector:
     )
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_keeps_neighbors_when_distinct_count_is_unsupported(
-        self, mock_query, null_count, distinct_result, expected_distinct_count
+        self, mock_query, monkeypatch, null_count, distinct_result, expected_distinct_count
     ):
         from scherlok.connectors.bigquery import BigQueryConnector
+
+        bad_request_error = _install_bigquery_bad_request(monkeypatch)
 
         def query(sql):
             if "COUNT(DISTINCT `payload`)" in sql:
                 if "COUNTIF(`payload` IS NULL)" in sql or distinct_result == "unsupported":
-                    raise ValueError("ARRAY values are not groupable")
+                    raise bad_request_error("unsupported distinct type")
                 return [{"distinct_count": distinct_result}]
             if "COUNTIF(`payload` IS NULL)" in sql:
                 return [{"null_count": null_count, "row_count": 2}]
             if "COUNTIF(`amount` IS NULL)" in sql:
                 return [{"null_count": 0, "distinct_count": 2}]
             if "AVG(CAST(`payload` AS FLOAT64))" in sql:
-                raise ValueError("JSON cannot be cast to FLOAT64")
+                raise bad_request_error("unsupported cast")
             if "AVG(CAST(`amount` AS FLOAT64))" in sql:
                 return [{"mean": 7.0, "stddev": 2.0}]
             raise AssertionError(f"unexpected query: {sql}")
@@ -237,7 +316,7 @@ class TestBigQueryConnector:
         stats = c.get_table_stats(
             "events",
             [
-                {"name": "payload", "type": "ARRAY<STRING>"},
+                {"name": "payload", "type": "STRUCT<value STRING>"},
                 {"name": "amount", "type": "FLOAT64"},
             ],
         )
@@ -258,12 +337,19 @@ class TestBigQueryConnector:
         }
 
     @pytest.mark.parametrize(
-        ("null_count", "expected_distinct_count"),
-        [(2, 0), (1, None)],
+        ("payload_type", "null_count", "expected_distinct_count"),
+        [
+            ("JSON", 2, 0),
+            ("JSON", 1, None),
+            ("ARRAY<STRING>", 2, 0),
+            ("ARRAY<JSON>", 1, None),
+            ("STRUCT<metadata JSON>", 1, None),
+            ("STRUCT<items ARRAY<STRING>>", 1, None),
+        ],
     )
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_skips_unsupported_distinct_in_batch(
-        self, mock_query, null_count, expected_distinct_count
+        self, mock_query, payload_type, null_count, expected_distinct_count
     ):
         from scherlok.connectors.bigquery import BigQueryConnector
 
@@ -283,7 +369,7 @@ class TestBigQueryConnector:
         stats = c.get_table_stats(
             "events",
             [
-                {"name": "payload", "type": "JSON"},
+                {"name": "payload", "type": payload_type},
                 {"name": "amount", "type": "FLOAT64"},
             ],
         )

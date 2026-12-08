@@ -9,8 +9,7 @@ try:
     import duckdb
 except ImportError as exc:
     raise ImportError(
-        "duckdb is required for the DuckDB connector. "
-        "Install it with: pip install scherlok[duckdb]"
+        "duckdb is required for the DuckDB connector. Install it with: pip install scherlok[duckdb]"
     ) from exc
 
 from scherlok.connectors.base import (
@@ -194,8 +193,9 @@ class DuckDBConnector(BaseConnector):
                     ]
                 )
                 mean_alias = stddev_alias = None
-                data_type = str(column.get("type", "")).split("(", 1)[0].strip().upper()
-                if data_type in NUMERIC_DATA_TYPES:
+                data_type = str(column.get("type", "")).strip().upper()
+                base_type = data_type.split("(", 1)[0].strip()
+                if "[" not in data_type and base_type in NUMERIC_DATA_TYPES:
                     mean_alias = f"mean_{index}"
                     stddev_alias = f"stddev_{index}"
                     aggregates.extend(

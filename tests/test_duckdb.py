@@ -78,7 +78,7 @@ def test_connect_failure_sets_last_error(tmp_path):
     from scherlok.connectors.duckdb import DuckDBConnector
 
     missing_dir = tmp_path / "missing" / "database.duckdb"
-    c = DuckDBConnector(f"duckdb://{missing_dir}")
+    c = DuckDBConnector(f"duckdb:///{missing_dir.as_posix()}")
 
     assert c.connect() is False
     assert c.last_error
@@ -106,9 +106,7 @@ def test_get_row_count(connector):
 
 
 def test_get_columns(connector):
-    connector._conn.execute(
-        "CREATE TABLE users (id INTEGER NOT NULL, email VARCHAR, score DOUBLE)"
-    )
+    connector._conn.execute("CREATE TABLE users (id INTEGER NOT NULL, email VARCHAR, score DOUBLE)")
 
     columns = connector.get_columns("users")
 
@@ -150,36 +148,64 @@ def test_get_column_stats_returns_no_column_values(connector):
         assert value not in repr(email_stats) + repr(score_stats)
 
 
-def test_get_table_stats_preserves_profiles_with_one_query(tmp_path):
-    import duckdb
-
+def test_get_table_stats_preserves_profiles_with_one_query():
     from scherlok.connectors.duckdb import DuckDBConnector
 
     connector = DuckDBConnector("duckdb:///:memory:")
-    connector._conn = duckdb.connect(str(tmp_path / "profiles.duckdb"))
-    connector._conn.execute("CREATE TABLE measurements (email VARCHAR, value DOUBLE)")
-    connector._conn.execute(
-        "INSERT INTO measurements VALUES "
-        "('a@example.invalid', 1.0), ('a@example.invalid', 2.0), "
-        "('b@example.invalid', 2.0), (NULL, NULL)"
-    )
-    columns = connector.get_columns("measurements")
-    counted = _CountingConnection(connector._conn)
-    connector._conn = counted
+    assert connector.connect() is True
+    try:
+        connector._conn.execute("CREATE TABLE measurements (email VARCHAR, value DOUBLE)")
+        connector._conn.execute(
+            "INSERT INTO measurements VALUES "
+            "('a@example.invalid', 1.0), ('a@example.invalid', 2.0), "
+            "('b@example.invalid', 2.0), (NULL, NULL)"
+        )
+        columns = connector.get_columns("measurements")
+        counted = _CountingConnection(connector._conn)
+        connector._conn = counted
 
-    stats = connector.get_table_stats("measurements", columns)
+        stats = connector.get_table_stats("measurements", columns)
 
-    assert stats == {
-        "email": {"null_count": 1, "distinct_count": 2, "mean": None, "stddev": None},
-        "value": {
-            "null_count": 1,
-            "distinct_count": 2,
-            "mean": pytest.approx(5 / 3),
-            "stddev": pytest.approx(1 / (3**0.5)),
-        },
-    }
-    assert len(counted.queries) == 1
-    connector.close()
+        assert stats == {
+            "email": {"null_count": 1, "distinct_count": 2, "mean": None, "stddev": None},
+            "value": {
+                "null_count": 1,
+                "distinct_count": 2,
+                "mean": pytest.approx(5 / 3),
+                "stddev": pytest.approx(1 / (3**0.5)),
+            },
+        }
+        assert len(counted.queries) == 1
+    finally:
+        connector.close()
+
+
+def test_get_table_stats_skips_numeric_list_columns_without_fallback():
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    assert connector.connect() is True
+    try:
+        connector._conn.execute(
+            "CREATE TABLE measurements (amounts DECIMAL(18, 3)[], amount DOUBLE)"
+        )
+        connector._conn.execute("INSERT INTO measurements VALUES ([1.25, 2.5], 5.0), (NULL, 7.0)")
+        columns = connector.get_columns("measurements")
+        list_type = next(column["type"] for column in columns if column["name"] == "amounts")
+        assert "[" in list_type
+        counted = _CountingConnection(connector._conn)
+        connector._conn = counted
+
+        stats = connector.get_table_stats("measurements", columns)
+
+        assert stats["amounts"]["mean"] is None
+        assert stats["amounts"]["stddev"] is None
+        assert stats["amount"]["mean"] == 6.0
+        assert len(counted.queries) == 1
+        assert 'AVG("amounts")' not in counted.queries[0]
+        assert 'AVG("amount")' in counted.queries[0]
+    finally:
+        connector.close()
 
 
 def test_get_table_stats_keeps_valid_columns_when_nan_stddev_fails(connector):
@@ -187,8 +213,7 @@ def test_get_table_stats_keeps_valid_columns_when_nan_stddev_fails(connector):
 
     connector._conn.execute("CREATE TABLE measurements (unstable DOUBLE, stable INTEGER)")
     connector._conn.execute(
-        "INSERT INTO measurements VALUES (CAST('NaN' AS DOUBLE), 1), "
-        "(CAST('NaN' AS DOUBLE), 3)"
+        "INSERT INTO measurements VALUES (CAST('NaN' AS DOUBLE), 1), (CAST('NaN' AS DOUBLE), 3)"
     )
 
     connection = connector._conn
@@ -252,8 +277,10 @@ def test_get_table_stats_chunks_wide_tables(connector):
     stats = connector.get_table_stats("wide", columns)
 
     assert len(stats) == 51
-    assert all(item == {"null_count": 0, "distinct_count": 1, "mean": 1.0, "stddev": None}
-               for item in stats.values())
+    assert all(
+        item == {"null_count": 0, "distinct_count": 1, "mean": 1.0, "stddev": None}
+        for item in stats.values()
+    )
     assert len(counted.queries) == 2
     connector.close()
 

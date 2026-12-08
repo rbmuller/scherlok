@@ -1,5 +1,6 @@
 """BigQuery connector using google-cloud-bigquery."""
 
+import re
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -20,6 +21,29 @@ _COLUMNS_VIEW = "INFORMATION_SCHEMA.COLUMNS"
 _TABLES_METADATA = "__TABLES__"
 NUMERIC_DATA_TYPES = {"INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC"}
 NON_GROUPABLE_DISTINCT_TYPES = {"GEOGRAPHY", "JSON"}
+_NON_GROUPABLE_NESTED_TYPE = re.compile(r"(?:\bARRAY\s*<|\bJSON(?=\s*[,>])|\bGEOGRAPHY(?=\s*[,>]))")
+
+
+def _normalized_data_type(data_type: Any) -> str:
+    """Return the base type without BigQuery's optional precision parameters."""
+    return str(data_type or "").split("(", 1)[0].strip().upper()
+
+
+def _has_non_groupable_distinct_type(data_type: str) -> bool:
+    """Whether a type cannot safely appear in ``COUNT(DISTINCT ...)``."""
+    normalized = data_type.strip().upper()
+    return normalized in NON_GROUPABLE_DISTINCT_TYPES or bool(
+        _NON_GROUPABLE_NESTED_TYPE.search(normalized)
+    )
+
+
+def _is_bad_request(error: Exception) -> bool:
+    """Identify BigQuery's client error for an unsupported query or type."""
+    try:
+        from google.api_core.exceptions import BadRequest
+    except ImportError:
+        return False
+    return isinstance(error, BadRequest)
 
 
 def _escape(text: str, quote: str) -> str:
@@ -207,7 +231,9 @@ class BigQueryConnector(BaseConnector):
         )
         try:
             rows = self._query(sql)
-        except Exception:
+        except Exception as error:
+            if not _is_bad_request(error):
+                raise
             # BigQuery cannot count distinct values for some types such as JSON.
             # Keep the supported null count and report unknown cardinality.
             null_sql = (
@@ -233,7 +259,9 @@ class BigQueryConnector(BaseConnector):
                         and (distinct_count > 0 or non_null_rows == 0)
                         else None
                     )
-                except Exception:
+                except Exception as error:
+                    if not _is_bad_request(error):
+                        raise
                     stats["distinct_count"] = None
         else:
             if rows:
@@ -257,7 +285,9 @@ class BigQueryConnector(BaseConnector):
                 stats["stddev"] = rows[0]["stddev"]
             else:
                 stats["mean"] = stats["stddev"] = None
-        except Exception:
+        except Exception as error:
+            if not _is_bad_request(error):
+                raise
             stats["mean"] = stats["stddev"] = None
 
         return stats
@@ -278,8 +308,11 @@ class BigQueryConnector(BaseConnector):
                 quoted_column = self._quote_identifier(name)
                 null_alias = f"null_count_{index}"
                 data_type = str(column.get("type", "")).strip().upper()
+                base_type = _normalized_data_type(data_type)
                 distinct_alias = (
-                    None if data_type in NON_GROUPABLE_DISTINCT_TYPES else f"distinct_count_{index}"
+                    None
+                    if _has_non_groupable_distinct_type(data_type)
+                    else f"distinct_count_{index}"
                 )
                 aggregates.append(f"COUNTIF({quoted_column} IS NULL) AS {null_alias}")
                 if distinct_alias is None:
@@ -288,7 +321,7 @@ class BigQueryConnector(BaseConnector):
                     aggregates.append(f"COUNT(DISTINCT {quoted_column}) AS {distinct_alias}")
                 mean_alias = stddev_alias = None
                 invalid_numeric_alias = None
-                if data_type in NUMERIC_DATA_TYPES:
+                if base_type in NUMERIC_DATA_TYPES:
                     mean_alias = f"mean_{index}"
                     stddev_alias = f"stddev_{index}"
                     aggregates.extend(
@@ -297,7 +330,7 @@ class BigQueryConnector(BaseConnector):
                             f"STDDEV(CAST({quoted_column} AS FLOAT64)) AS {stddev_alias}",
                         ]
                     )
-                elif data_type == "STRING":
+                elif base_type == "STRING":
                     # Preserve the old CAST query's all-or-nothing moments for strings.
                     mean_alias = f"mean_{index}"
                     stddev_alias = f"stddev_{index}"
@@ -328,7 +361,9 @@ class BigQueryConnector(BaseConnector):
 
             try:
                 rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
-            except Exception:
+            except Exception as error:
+                if not _is_bad_request(error):
+                    raise
                 # One failed aggregate must not discard counts or profiles for
                 # neighboring columns. The single-column path preserves counts
                 # when its numeric moments cannot be calculated.
