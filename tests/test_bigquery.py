@@ -169,6 +169,43 @@ class TestBigQueryConnector:
         ) in sql
 
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_keeps_neighbor_columns_when_a_batch_aggregate_fails(self, mock_query):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        mock_query.side_effect = [
+            ArithmeticError("AVG overflow"),
+            [{"null_count": 1, "distinct_count": 3}],
+            ArithmeticError("AVG overflow"),
+            [{"null_count": 0, "distinct_count": 2}],
+            [{"mean": 3.0, "stddev": 1.0}],
+        ]
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        stats = c.get_table_stats(
+            "users",
+            [
+                {"name": "overflowing_amount", "type": "FLOAT64"},
+                {"name": "valid_amount", "type": "FLOAT64"},
+            ],
+        )
+
+        assert stats == {
+            "overflowing_amount": {
+                "null_count": 1,
+                "distinct_count": 3,
+                "mean": None,
+                "stddev": None,
+            },
+            "valid_amount": {
+                "null_count": 0,
+                "distinct_count": 2,
+                "mean": 3.0,
+                "stddev": 1.0,
+            },
+        }
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_chunks_wide_tables(self, mock_query):
         from scherlok.connectors.bigquery import BigQueryConnector
 

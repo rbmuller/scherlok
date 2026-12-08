@@ -290,7 +290,15 @@ class BigQueryConnector(BaseConnector):
                     )
                 )
 
-            rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
+            try:
+                rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
+            except Exception:
+                # One failed aggregate must not discard counts or profiles for
+                # neighboring columns. The single-column path preserves counts
+                # when its numeric moments cannot be calculated.
+                for name, *_ in aliases:
+                    result[name] = self.get_column_stats(table, name)
+                continue
             row = rows[0] if rows else {}
             for (
                 name,
