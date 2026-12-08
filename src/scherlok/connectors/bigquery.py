@@ -240,7 +240,7 @@ class BigQueryConnector(BaseConnector):
         for start in range(0, len(columns), TABLE_STATS_CHUNK_SIZE):
             chunk = columns[start : start + TABLE_STATS_CHUNK_SIZE]
             aggregates: list[str] = []
-            aliases: list[tuple[str, str, str, str | None, str | None]] = []
+            aliases: list[tuple[str, str, str, str | None, str | None, str | None]] = []
 
             for index, column in enumerate(chunk):
                 name = column["name"]
@@ -254,6 +254,7 @@ class BigQueryConnector(BaseConnector):
                     ]
                 )
                 mean_alias = stddev_alias = None
+                invalid_numeric_alias = None
                 data_type = str(column.get("type", "")).strip().upper()
                 if data_type in NUMERIC_DATA_TYPES:
                     mean_alias = f"mean_{index}"
@@ -264,13 +265,49 @@ class BigQueryConnector(BaseConnector):
                             f"STDDEV(CAST({quoted_column} AS FLOAT64)) AS {stddev_alias}",
                         ]
                     )
-                aliases.append((name, null_alias, distinct_alias, mean_alias, stddev_alias))
+                elif data_type == "STRING":
+                    # Preserve the old CAST query's all-or-nothing moments for strings.
+                    mean_alias = f"mean_{index}"
+                    stddev_alias = f"stddev_{index}"
+                    invalid_numeric_alias = f"invalid_numeric_count_{index}"
+                    aggregates.extend(
+                        [
+                            f"AVG(SAFE_CAST({quoted_column} AS FLOAT64)) AS {mean_alias}",
+                            f"STDDEV(SAFE_CAST({quoted_column} AS FLOAT64)) AS {stddev_alias}",
+                            f"COUNTIF({quoted_column} IS NOT NULL AND "
+                            f"SAFE_CAST({quoted_column} AS FLOAT64) IS NULL) AS "
+                            f"{invalid_numeric_alias}",
+                        ]
+                    )
+                aliases.append(
+                    (
+                        name,
+                        null_alias,
+                        distinct_alias,
+                        mean_alias,
+                        stddev_alias,
+                        invalid_numeric_alias,
+                    )
+                )
 
             rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
             row = rows[0] if rows else {}
-            for name, null_alias, distinct_alias, mean_alias, stddev_alias in aliases:
-                mean = row.get(mean_alias) if mean_alias else None
-                stddev = row.get(stddev_alias) if stddev_alias else None
+            for (
+                name,
+                null_alias,
+                distinct_alias,
+                mean_alias,
+                stddev_alias,
+                invalid_numeric_alias,
+            ) in aliases:
+                has_invalid_numeric_values = (
+                    bool(row.get(invalid_numeric_alias)) if invalid_numeric_alias else False
+                )
+                if has_invalid_numeric_values:
+                    mean = stddev = None
+                else:
+                    mean = row.get(mean_alias) if mean_alias else None
+                    stddev = row.get(stddev_alias) if stddev_alias else None
                 result[name] = {
                     "null_count": int(row.get(null_alias) or 0),
                     "distinct_count": int(row.get(distinct_alias) or 0),

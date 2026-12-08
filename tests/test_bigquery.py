@@ -118,6 +118,57 @@ class TestBigQueryConnector:
         assert "AVG(CAST(`email` AS FLOAT64))" not in sql
 
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_preserves_numeric_string_moments(self, mock_query):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        mock_query.return_value = [
+            {
+                "null_count_0": 0,
+                "distinct_count_0": 3,
+                "mean_0": 2.0,
+                "stddev_0": 1.0,
+                "invalid_numeric_count_0": 0,
+                "null_count_1": 0,
+                "distinct_count_1": 3,
+                "mean_1": 3.5,
+                "stddev_1": 1.5,
+                "invalid_numeric_count_1": 1,
+            }
+        ]
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        stats = c.get_table_stats(
+            "users",
+            [
+                {"name": "numeric_text", "type": "STRING"},
+                {"name": "mixed_text", "type": "STRING"},
+            ],
+        )
+
+        assert stats == {
+            "numeric_text": {
+                "null_count": 0,
+                "distinct_count": 3,
+                "mean": 2.0,
+                "stddev": 1.0,
+            },
+            "mixed_text": {
+                "null_count": 0,
+                "distinct_count": 3,
+                "mean": None,
+                "stddev": None,
+            },
+        }
+        assert mock_query.call_count == 1
+        sql = mock_query.call_args.args[0]
+        assert "AVG(SAFE_CAST(`numeric_text` AS FLOAT64)) AS mean_0" in sql
+        assert (
+            "COUNTIF(`mixed_text` IS NOT NULL AND SAFE_CAST(`mixed_text` AS FLOAT64) IS NULL) "
+            "AS invalid_numeric_count_1"
+        ) in sql
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_chunks_wide_tables(self, mock_query):
         from scherlok.connectors.bigquery import BigQueryConnector
 
