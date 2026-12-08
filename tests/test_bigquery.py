@@ -205,6 +205,108 @@ class TestBigQueryConnector:
             },
         }
 
+    @pytest.mark.parametrize(
+        ("null_count", "distinct_result", "expected_distinct_count"),
+        [(1, "unsupported", None), (1, 0, None), (1, 1, 1), (2, 0, 0)],
+    )
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_keeps_neighbors_when_distinct_count_is_unsupported(
+        self, mock_query, null_count, distinct_result, expected_distinct_count
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        def query(sql):
+            if "COUNT(DISTINCT `payload`)" in sql:
+                if "COUNTIF(`payload` IS NULL)" in sql or distinct_result == "unsupported":
+                    raise ValueError("ARRAY values are not groupable")
+                return [{"distinct_count": distinct_result}]
+            if "COUNTIF(`payload` IS NULL)" in sql:
+                return [{"null_count": null_count, "row_count": 2}]
+            if "COUNTIF(`amount` IS NULL)" in sql:
+                return [{"null_count": 0, "distinct_count": 2}]
+            if "AVG(CAST(`payload` AS FLOAT64))" in sql:
+                raise ValueError("JSON cannot be cast to FLOAT64")
+            if "AVG(CAST(`amount` AS FLOAT64))" in sql:
+                return [{"mean": 7.0, "stddev": 2.0}]
+            raise AssertionError(f"unexpected query: {sql}")
+
+        mock_query.side_effect = query
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        stats = c.get_table_stats(
+            "events",
+            [
+                {"name": "payload", "type": "ARRAY<STRING>"},
+                {"name": "amount", "type": "FLOAT64"},
+            ],
+        )
+
+        assert stats == {
+            "payload": {
+                "null_count": null_count,
+                "distinct_count": expected_distinct_count,
+                "mean": None,
+                "stddev": None,
+            },
+            "amount": {
+                "null_count": 0,
+                "distinct_count": 2,
+                "mean": 7.0,
+                "stddev": 2.0,
+            },
+        }
+
+    @pytest.mark.parametrize(
+        ("null_count", "expected_distinct_count"),
+        [(2, 0), (1, None)],
+    )
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_skips_unsupported_distinct_in_batch(
+        self, mock_query, null_count, expected_distinct_count
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        mock_query.return_value = [
+            {
+                "null_count_0": null_count,
+                "null_count_1": 0,
+                "distinct_count_1": 2,
+                "mean_1": 7.0,
+                "stddev_1": 2.0,
+                "row_count": 2,
+            }
+        ]
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        stats = c.get_table_stats(
+            "events",
+            [
+                {"name": "payload", "type": "JSON"},
+                {"name": "amount", "type": "FLOAT64"},
+            ],
+        )
+
+        assert stats == {
+            "payload": {
+                "null_count": null_count,
+                "distinct_count": expected_distinct_count,
+                "mean": None,
+                "stddev": None,
+            },
+            "amount": {
+                "null_count": 0,
+                "distinct_count": 2,
+                "mean": 7.0,
+                "stddev": 2.0,
+            },
+        }
+        assert mock_query.call_count == 1
+        sql = mock_query.call_args.args[0]
+        assert "COUNT(DISTINCT `payload`)" not in sql
+        assert "COUNT(*) AS row_count" in sql
+
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_chunks_wide_tables(self, mock_query):
         from scherlok.connectors.bigquery import BigQueryConnector

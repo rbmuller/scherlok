@@ -19,6 +19,7 @@ _SINGLE_QUOTE = "'"
 _COLUMNS_VIEW = "INFORMATION_SCHEMA.COLUMNS"
 _TABLES_METADATA = "__TABLES__"
 NUMERIC_DATA_TYPES = {"INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC"}
+NON_GROUPABLE_DISTINCT_TYPES = {"GEOGRAPHY", "JSON"}
 
 
 def _escape(text: str, quote: str) -> str:
@@ -68,8 +69,7 @@ class BigQueryConnector(BaseConnector):
             from google.cloud import bigquery
         except ImportError:
             self._last_error = (
-                "google-cloud-bigquery not installed\n"
-                "  Hint: pip install scherlok[bigquery]"
+                "google-cloud-bigquery not installed\n  Hint: pip install scherlok[bigquery]"
             )
             return False
 
@@ -205,13 +205,43 @@ class BigQueryConnector(BaseConnector):
             f"  COUNT(DISTINCT {col}) AS distinct_count "
             f"FROM {fqn}"
         )
-        rows = self._query(sql)
-        if rows:
-            stats["null_count"] = rows[0]["null_count"]
-            stats["distinct_count"] = rows[0]["distinct_count"]
+        try:
+            rows = self._query(sql)
+        except Exception:
+            # BigQuery cannot count distinct values for some types such as JSON.
+            # Keep the supported null count and report unknown cardinality.
+            null_sql = (
+                f"SELECT COUNTIF({col} IS NULL) AS null_count, COUNT(*) AS row_count FROM {fqn}"
+            )
+            null_rows = self._query(null_sql)
+            if null_rows:
+                stats["null_count"] = null_count = null_rows[0]["null_count"]
+                row_count = null_rows[0]["row_count"]
+            else:
+                stats["null_count"] = null_count = row_count = 0
+            if null_count == row_count:
+                stats["distinct_count"] = 0
+            else:
+                distinct_sql = f"SELECT COUNT(DISTINCT {col}) AS distinct_count FROM {fqn}"
+                try:
+                    distinct_rows = self._query(distinct_sql)
+                    distinct_count = distinct_rows[0]["distinct_count"] if distinct_rows else 0
+                    non_null_rows = row_count - null_count
+                    stats["distinct_count"] = (
+                        distinct_count
+                        if distinct_count <= non_null_rows
+                        and (distinct_count > 0 or non_null_rows == 0)
+                        else None
+                    )
+                except Exception:
+                    stats["distinct_count"] = None
         else:
-            stats["null_count"] = 0
-            stats["distinct_count"] = 0
+            if rows:
+                stats["null_count"] = rows[0]["null_count"]
+                stats["distinct_count"] = rows[0]["distinct_count"]
+            else:
+                stats["null_count"] = 0
+                stats["distinct_count"] = 0
 
         # Numeric stats
         try:
@@ -240,22 +270,24 @@ class BigQueryConnector(BaseConnector):
         for start in range(0, len(columns), TABLE_STATS_CHUNK_SIZE):
             chunk = columns[start : start + TABLE_STATS_CHUNK_SIZE]
             aggregates: list[str] = []
-            aliases: list[tuple[str, str, str, str | None, str | None, str | None]] = []
+            aliases: list[tuple[str, str, str | None, str | None, str | None, str | None]] = []
+            has_non_groupable_type = False
 
             for index, column in enumerate(chunk):
                 name = column["name"]
                 quoted_column = self._quote_identifier(name)
                 null_alias = f"null_count_{index}"
-                distinct_alias = f"distinct_count_{index}"
-                aggregates.extend(
-                    [
-                        f"COUNTIF({quoted_column} IS NULL) AS {null_alias}",
-                        f"COUNT(DISTINCT {quoted_column}) AS {distinct_alias}",
-                    ]
+                data_type = str(column.get("type", "")).strip().upper()
+                distinct_alias = (
+                    None if data_type in NON_GROUPABLE_DISTINCT_TYPES else f"distinct_count_{index}"
                 )
+                aggregates.append(f"COUNTIF({quoted_column} IS NULL) AS {null_alias}")
+                if distinct_alias is None:
+                    has_non_groupable_type = True
+                else:
+                    aggregates.append(f"COUNT(DISTINCT {quoted_column}) AS {distinct_alias}")
                 mean_alias = stddev_alias = None
                 invalid_numeric_alias = None
-                data_type = str(column.get("type", "")).strip().upper()
                 if data_type in NUMERIC_DATA_TYPES:
                     mean_alias = f"mean_{index}"
                     stddev_alias = f"stddev_{index}"
@@ -290,6 +322,10 @@ class BigQueryConnector(BaseConnector):
                     )
                 )
 
+            row_count_alias = "row_count" if has_non_groupable_type else None
+            if row_count_alias:
+                aggregates.append(f"COUNT(*) AS {row_count_alias}")
+
             try:
                 rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
             except Exception:
@@ -316,9 +352,16 @@ class BigQueryConnector(BaseConnector):
                 else:
                     mean = row.get(mean_alias) if mean_alias else None
                     stddev = row.get(stddev_alias) if stddev_alias else None
+                null_count = int(row.get(null_alias) or 0)
+                if distinct_alias:
+                    distinct_count = int(row.get(distinct_alias) or 0)
+                elif row_count_alias and int(row.get(row_count_alias) or 0) == null_count:
+                    distinct_count = 0
+                else:
+                    distinct_count = None
                 result[name] = {
-                    "null_count": int(row.get(null_alias) or 0),
-                    "distinct_count": int(row.get(distinct_alias) or 0),
+                    "null_count": null_count,
+                    "distinct_count": distinct_count,
                     "mean": float(mean) if mean is not None else None,
                     "stddev": float(stddev) if stddev is not None else None,
                 }
