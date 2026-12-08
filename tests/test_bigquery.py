@@ -12,12 +12,19 @@ from scherlok.store.sqlite import RAW_VALUE_KEYS
 
 def _install_bigquery_bad_request(monkeypatch):
     class BadRequestError(Exception):
-        pass
+        def __init__(self, message, errors=()):
+            super().__init__(message)
+            self.message = message
+            self.errors = list(errors)
 
     exceptions = ModuleType("google.api_core.exceptions")
     setattr(exceptions, "BadRequest", BadRequestError)
     monkeypatch.setitem(sys.modules, "google.api_core.exceptions", exceptions)
     return BadRequestError
+
+
+def _bigquery_error(reason, message):
+    return {"reason": reason, "message": message}
 
 
 class TestBigQueryConnector:
@@ -85,6 +92,94 @@ class TestBigQueryConnector:
             c.get_column_stats("users", "score")
 
         assert mock_query.call_count == 1
+
+    @pytest.mark.parametrize("reason", ["resourcesExceeded", "tableUnavailable"])
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_column_stats_reraises_non_type_bigquery_bad_requests(
+        self, mock_query, monkeypatch, reason
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        bad_request_error = _install_bigquery_bad_request(monkeypatch)
+        message = "BigQuery query cannot proceed"
+        mock_query.side_effect = bad_request_error(
+            message, errors=[_bigquery_error(reason, message)]
+        )
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        with pytest.raises(bad_request_error, match="BigQuery query cannot proceed"):
+            c.get_column_stats("users", "score")
+
+        assert mock_query.call_count == 1
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_column_stats_falls_back_for_unsupported_type_bad_request(
+        self, mock_query, monkeypatch
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        bad_request_error = _install_bigquery_bad_request(monkeypatch)
+        message = "Grouping by expressions of type ARRAY is not allowed at [1:1]"
+        unsupported_type_error = bad_request_error(
+            message, errors=[_bigquery_error("invalidQuery", message)]
+        )
+        mock_query.side_effect = [
+            unsupported_type_error,
+            [{"null_count": 1, "row_count": 2}],
+            unsupported_type_error,
+            [{"mean": None, "stddev": None}],
+        ]
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        stats = c.get_column_stats("events", "payload")
+
+        assert stats == {
+            "null_count": 1,
+            "distinct_count": None,
+            "mean": None,
+            "stddev": None,
+        }
+        assert mock_query.call_count == 4
+
+    @pytest.mark.parametrize("reason", ["resourcesExceeded", "tableUnavailable"])
+    @pytest.mark.parametrize("failure_stage", ["distinct_retry", "moments"])
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_column_stats_reraises_non_type_bad_request_during_fallback(
+        self, mock_query, monkeypatch, failure_stage, reason
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        bad_request_error = _install_bigquery_bad_request(monkeypatch)
+        transient_message = "BigQuery operation is temporarily unavailable"
+        transient_error = bad_request_error(
+            transient_message,
+            errors=[_bigquery_error(reason, transient_message)],
+        )
+        if failure_stage == "distinct_retry":
+            unsupported_message = "Grouping by expressions of type ARRAY is not allowed"
+            unsupported_error = bad_request_error(
+                unsupported_message,
+                errors=[_bigquery_error("invalidQuery", unsupported_message)],
+            )
+            mock_query.side_effect = [
+                unsupported_error,
+                [{"null_count": 1, "row_count": 2}],
+                transient_error,
+            ]
+            expected_calls = 3
+        else:
+            mock_query.side_effect = [[{"null_count": 0, "distinct_count": 2}], transient_error]
+            expected_calls = 2
+
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        with pytest.raises(bad_request_error, match="temporarily unavailable"):
+            c.get_column_stats("events", "payload")
+
+        assert mock_query.call_count == expected_calls
 
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_column_stats_queries_no_column_values(self, mock_query):
@@ -242,6 +337,45 @@ class TestBigQueryConnector:
 
         assert mock_query.call_count == 1
 
+    @pytest.mark.parametrize("reason", ["resourcesExceeded", "tableUnavailable"])
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_reraises_non_type_bigquery_bad_requests(
+        self, mock_query, monkeypatch, reason
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        bad_request_error = _install_bigquery_bad_request(monkeypatch)
+        message = "BigQuery query cannot proceed"
+        mock_query.side_effect = bad_request_error(
+            message, errors=[_bigquery_error(reason, message)]
+        )
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        with pytest.raises(bad_request_error, match="BigQuery query cannot proceed"):
+            c.get_table_stats("users", [{"name": "amount", "type": "FLOAT64"}])
+
+        assert mock_query.call_count == 1
+
+    @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
+    def test_get_table_stats_reraises_unrelated_invalid_query_bad_request(
+        self, mock_query, monkeypatch
+    ):
+        from scherlok.connectors.bigquery import BigQueryConnector
+
+        bad_request_error = _install_bigquery_bad_request(monkeypatch)
+        message = "Syntax error: Unexpected keyword SELECT at [1:1]"
+        mock_query.side_effect = bad_request_error(
+            message, errors=[_bigquery_error("invalidQuery", message)]
+        )
+        c = BigQueryConnector("bigquery://proj/ds")
+        c._client = MagicMock()
+
+        with pytest.raises(bad_request_error, match="Unexpected keyword SELECT"):
+            c.get_table_stats("users", [{"name": "amount", "type": "FLOAT64"}])
+
+        assert mock_query.call_count == 1
+
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_keeps_neighbor_columns_when_a_batch_aggregate_fails(
         self, mock_query, monkeypatch
@@ -250,9 +384,15 @@ class TestBigQueryConnector:
 
         bad_request_error = _install_bigquery_bad_request(monkeypatch)
         mock_query.side_effect = [
-            bad_request_error("unsupported aggregate"),
+            bad_request_error(
+                "numeric overflow in AVG",
+                errors=[_bigquery_error("invalidQuery", "numeric overflow in AVG")],
+            ),
             [{"null_count": 1, "distinct_count": 3}],
-            bad_request_error("unsupported aggregate"),
+            bad_request_error(
+                "numeric overflow in AVG",
+                errors=[_bigquery_error("invalidQuery", "numeric overflow in AVG")],
+            ),
             [{"null_count": 0, "distinct_count": 2}],
             [{"mean": 3.0, "stddev": 1.0}],
         ]
@@ -293,18 +433,28 @@ class TestBigQueryConnector:
         from scherlok.connectors.bigquery import BigQueryConnector
 
         bad_request_error = _install_bigquery_bad_request(monkeypatch)
+        unsupported_distinct_message = "Grouping by expressions of type UNKNOWN is not allowed"
+        unsupported_distinct_error = bad_request_error(
+            unsupported_distinct_message,
+            errors=[_bigquery_error("invalidQuery", unsupported_distinct_message)],
+        )
+        unsupported_cast_message = "Invalid cast from UNKNOWN to FLOAT64"
+        unsupported_cast_error = bad_request_error(
+            unsupported_cast_message,
+            errors=[_bigquery_error("invalidQuery", unsupported_cast_message)],
+        )
 
         def query(sql):
             if "COUNT(DISTINCT `payload`)" in sql:
                 if "COUNTIF(`payload` IS NULL)" in sql or distinct_result == "unsupported":
-                    raise bad_request_error("unsupported distinct type")
+                    raise unsupported_distinct_error
                 return [{"distinct_count": distinct_result}]
             if "COUNTIF(`payload` IS NULL)" in sql:
                 return [{"null_count": null_count, "row_count": 2}]
             if "COUNTIF(`amount` IS NULL)" in sql:
                 return [{"null_count": 0, "distinct_count": 2}]
             if "AVG(CAST(`payload` AS FLOAT64))" in sql:
-                raise bad_request_error("unsupported cast")
+                raise unsupported_cast_error
             if "AVG(CAST(`amount` AS FLOAT64))" in sql:
                 return [{"mean": 7.0, "stddev": 2.0}]
             raise AssertionError(f"unexpected query: {sql}")
@@ -316,7 +466,7 @@ class TestBigQueryConnector:
         stats = c.get_table_stats(
             "events",
             [
-                {"name": "payload", "type": "STRUCT<value STRING>"},
+                {"name": "payload", "type": "UNKNOWN"},
                 {"name": "amount", "type": "FLOAT64"},
             ],
         )

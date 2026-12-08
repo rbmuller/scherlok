@@ -1,7 +1,7 @@
 """BigQuery connector using google-cloud-bigquery."""
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -22,6 +22,17 @@ _TABLES_METADATA = "__TABLES__"
 NUMERIC_DATA_TYPES = {"INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC"}
 NON_GROUPABLE_DISTINCT_TYPES = {"GEOGRAPHY", "JSON"}
 _NON_GROUPABLE_NESTED_TYPE = re.compile(r"(?:\bARRAY\s*<|\bJSON(?=\s*[,>])|\bGEOGRAPHY(?=\s*[,>]))")
+_INVALID_GROUPING_TYPE = re.compile(
+    r"(?:grouping by expressions of type .+ is not allowed|"
+    r"\b(?:not groupable|must be groupable)\b|"
+    r"\binvalid cast from .+ to .+|"
+    r"\b(?:cannot|can't) cast .+ to .+|"
+    r"\btype\b.+\b(?:cannot|can't|is not allowed|is not supported)\b"
+    r".+\b(?:distinct|group|grouping)\b|"
+    r"\bdistinct\b.+\b(?:not allowed|not supported|cannot|can't)\b.+\btype\b)",
+    re.IGNORECASE,
+)
+_NUMERIC_OVERFLOW = re.compile(r"\boverflow\b", re.IGNORECASE)
 
 
 def _normalized_data_type(data_type: Any) -> str:
@@ -37,13 +48,44 @@ def _has_non_groupable_distinct_type(data_type: str) -> bool:
     )
 
 
-def _is_bad_request(error: Exception) -> bool:
-    """Identify BigQuery's client error for an unsupported query or type."""
+def _bigquery_bad_request_errors(error: Exception) -> list[Mapping[str, Any]]:
+    """Return BigQuery ErrorProto entries from an API-core BadRequest."""
     try:
         from google.api_core.exceptions import BadRequest
     except ImportError:
-        return False
-    return isinstance(error, BadRequest)
+        return []
+    if not isinstance(error, BadRequest):
+        return []
+
+    errors = getattr(error, "errors", ())
+    if not errors or any(not isinstance(detail, Mapping) for detail in errors):
+        return []
+    return list(errors)
+
+
+def _is_unsupported_type_bad_request(error: Exception) -> bool:
+    """Whether BigQuery rejected an operation because a type is unsupported."""
+    errors = _bigquery_bad_request_errors(error)
+    return bool(errors) and all(
+        detail.get("reason") == "invalidQuery"
+        and _INVALID_GROUPING_TYPE.search(str(detail.get("message", "")))
+        for detail in errors
+    )
+
+
+def _is_profile_overflow_bad_request(error: Exception) -> bool:
+    """Whether a profile aggregate failed on a BigQuery-reported overflow."""
+    errors = _bigquery_bad_request_errors(error)
+    return bool(errors) and all(
+        detail.get("reason") == "invalidQuery"
+        and _NUMERIC_OVERFLOW.search(str(detail.get("message", "")))
+        for detail in errors
+    )
+
+
+def _is_profile_local_bad_request(error: Exception) -> bool:
+    """Whether a BadRequest is safe to isolate to one column profile."""
+    return _is_unsupported_type_bad_request(error) or _is_profile_overflow_bad_request(error)
 
 
 def _escape(text: str, quote: str) -> str:
@@ -232,7 +274,7 @@ class BigQueryConnector(BaseConnector):
         try:
             rows = self._query(sql)
         except Exception as error:
-            if not _is_bad_request(error):
+            if not _is_unsupported_type_bad_request(error):
                 raise
             # BigQuery cannot count distinct values for some types such as JSON.
             # Keep the supported null count and report unknown cardinality.
@@ -260,7 +302,7 @@ class BigQueryConnector(BaseConnector):
                         else None
                     )
                 except Exception as error:
-                    if not _is_bad_request(error):
+                    if not _is_unsupported_type_bad_request(error):
                         raise
                     stats["distinct_count"] = None
         else:
@@ -286,7 +328,7 @@ class BigQueryConnector(BaseConnector):
             else:
                 stats["mean"] = stats["stddev"] = None
         except Exception as error:
-            if not _is_bad_request(error):
+            if not _is_profile_local_bad_request(error):
                 raise
             stats["mean"] = stats["stddev"] = None
 
@@ -362,7 +404,7 @@ class BigQueryConnector(BaseConnector):
             try:
                 rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
             except Exception as error:
-                if not _is_bad_request(error):
+                if not _is_profile_local_bad_request(error):
                     raise
                 # One failed aggregate must not discard counts or profiles for
                 # neighboring columns. The single-column path preserves counts
