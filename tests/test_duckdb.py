@@ -182,6 +182,64 @@ def test_get_table_stats_preserves_profiles_with_one_query(tmp_path):
     connector.close()
 
 
+def test_get_table_stats_keeps_valid_columns_when_nan_stddev_fails(connector):
+    import duckdb
+
+    connector._conn.execute("CREATE TABLE measurements (unstable DOUBLE, stable INTEGER)")
+    connector._conn.execute(
+        "INSERT INTO measurements VALUES (CAST('NaN' AS DOUBLE), 1), "
+        "(CAST('NaN' AS DOUBLE), 3)"
+    )
+
+    connection = connector._conn
+
+    class _NaNFailureConnection:
+        def execute(self, sql, *args):
+            if 'STDDEV_SAMP("unstable")' in sql:
+                raise duckdb.OutOfRangeException("STDDEV_SAMP is out of range")
+            return connection.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(connection, name)
+
+    connector._conn = _NaNFailureConnection()
+    stats = connector.get_table_stats("measurements", connector.get_columns("measurements"))
+
+    assert stats == {
+        "unstable": {
+            "null_count": 0,
+            "distinct_count": 1,
+            "mean": None,
+            "stddev": None,
+        },
+        "stable": {
+            "null_count": 0,
+            "distinct_count": 2,
+            "mean": pytest.approx(2.0),
+            "stddev": pytest.approx(2**0.5),
+        },
+    }
+
+
+def test_get_table_stats_includes_bignum_aggregates(connector):
+    import duckdb
+
+    try:
+        connector._conn.execute("CREATE TABLE large_numbers (value BIGNUM)")
+    except duckdb.Error as exc:
+        pytest.skip(f"DuckDB does not support BIGNUM: {exc}")
+    connector._conn.execute("INSERT INTO large_numbers VALUES (2), (3)")
+
+    stats = connector.get_table_stats("large_numbers", connector.get_columns("large_numbers"))
+
+    assert stats["value"] == {
+        "null_count": 0,
+        "distinct_count": 2,
+        "mean": pytest.approx(2.5),
+        "stddev": pytest.approx(2**-0.5),
+    }
+
+
 def test_get_table_stats_chunks_wide_tables(connector):
     columns_sql = ", ".join(f'"column_{index}" INTEGER' for index in range(51))
     values_sql = ", ".join("1" for _ in range(51))

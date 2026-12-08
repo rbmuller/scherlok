@@ -36,6 +36,7 @@ NUMERIC_DATA_TYPES = {
     "UINTEGER",
     "UBIGINT",
     "UHUGEINT",
+    "BIGNUM",
     "FLOAT",
     "REAL",
     "DOUBLE",
@@ -205,7 +206,15 @@ class DuckDBConnector(BaseConnector):
                     )
                 aliases.append((name, null_alias, distinct_alias, mean_alias, stddev_alias))
 
-            row = self._fetch_one(f"SELECT {', '.join(aggregates)} FROM {quoted_table}")
+            try:
+                row = self._fetch_one(f"SELECT {', '.join(aggregates)} FROM {quoted_table}")
+            except duckdb.Error:
+                # One unsupported or exceptional aggregate must not discard
+                # the other columns in the chunk. The single-column path
+                # already preserves counts when a numeric moment fails.
+                for name, *_ in aliases:
+                    result[name] = self.get_column_stats(table, name)
+                continue
             for name, null_alias, distinct_alias, mean_alias, stddev_alias in aliases:
                 result[name] = {
                     "null_count": int(row[null_alias] or 0),
