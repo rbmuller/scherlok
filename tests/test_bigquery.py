@@ -1,5 +1,6 @@
 """Tests for the BigQuery connector using mocks."""
 
+import re
 import sys
 from datetime import datetime, timezone
 from types import ModuleType
@@ -357,41 +358,56 @@ class TestBigQueryConnector:
 
         assert mock_query.call_count == 1
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Syntax error: Unexpected keyword SELECT at [1:1]",
+            "Unrecognized name: overflow at [1:7]",
+            "Syntax error: Unexpected identifier 'overflow' at [1:7]",
+        ],
+    )
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_reraises_unrelated_invalid_query_bad_request(
-        self, mock_query, monkeypatch
+        self, mock_query, monkeypatch, message
     ):
         from scherlok.connectors.bigquery import BigQueryConnector
 
         bad_request_error = _install_bigquery_bad_request(monkeypatch)
-        message = "Syntax error: Unexpected keyword SELECT at [1:1]"
         mock_query.side_effect = bad_request_error(
             message, errors=[_bigquery_error("invalidQuery", message)]
         )
         c = BigQueryConnector("bigquery://proj/ds")
         c._client = MagicMock()
 
-        with pytest.raises(bad_request_error, match="Unexpected keyword SELECT"):
+        with pytest.raises(bad_request_error, match=re.escape(message)):
             c.get_table_stats("users", [{"name": "amount", "type": "FLOAT64"}])
 
         assert mock_query.call_count == 1
 
+    @pytest.mark.parametrize(
+        "overflow_message",
+        [
+            "Error in AVG aggregation: numeric overflow",
+            "numeric overflow in AVG",
+            "Error in AVG aggregation: floating point overflow",
+        ],
+    )
     @patch("scherlok.connectors.bigquery.BigQueryConnector._query")
     def test_get_table_stats_keeps_neighbor_columns_when_a_batch_aggregate_fails(
-        self, mock_query, monkeypatch
+        self, mock_query, monkeypatch, overflow_message
     ):
         from scherlok.connectors.bigquery import BigQueryConnector
 
         bad_request_error = _install_bigquery_bad_request(monkeypatch)
         mock_query.side_effect = [
             bad_request_error(
-                "numeric overflow in AVG",
-                errors=[_bigquery_error("invalidQuery", "numeric overflow in AVG")],
+                overflow_message,
+                errors=[_bigquery_error("invalidQuery", overflow_message)],
             ),
             [{"null_count": 1, "distinct_count": 3}],
             bad_request_error(
-                "numeric overflow in AVG",
-                errors=[_bigquery_error("invalidQuery", "numeric overflow in AVG")],
+                overflow_message,
+                errors=[_bigquery_error("invalidQuery", overflow_message)],
             ),
             [{"null_count": 0, "distinct_count": 2}],
             [{"mean": 3.0, "stddev": 1.0}],

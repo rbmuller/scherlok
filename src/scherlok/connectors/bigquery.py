@@ -32,7 +32,11 @@ _INVALID_GROUPING_TYPE = re.compile(
     r"\bdistinct\b.+\b(?:not allowed|not supported|cannot|can't)\b.+\btype\b)",
     re.IGNORECASE,
 )
-_NUMERIC_OVERFLOW = re.compile(r"\boverflow\b", re.IGNORECASE)
+_NUMERIC_AVG_OVERFLOW = re.compile(
+    r"(?:\bError in AVG aggregation:\s*(?:numeric|floating[- ]point) overflow\b|"
+    r"\b(?:numeric|floating[- ]point) overflow (?:in|during) AVG\b)",
+    re.IGNORECASE,
+)
 
 
 def _normalized_data_type(data_type: Any) -> str:
@@ -74,11 +78,11 @@ def _is_unsupported_type_bad_request(error: Exception) -> bool:
 
 
 def _is_profile_overflow_bad_request(error: Exception) -> bool:
-    """Whether a profile aggregate failed on a BigQuery-reported overflow."""
+    """Whether AVG failed with a BigQuery numeric or floating-point overflow."""
     errors = _bigquery_bad_request_errors(error)
     return bool(errors) and all(
         detail.get("reason") == "invalidQuery"
-        and _NUMERIC_OVERFLOW.search(str(detail.get("message", "")))
+        and _NUMERIC_AVG_OVERFLOW.search(str(detail.get("message", "")))
         for detail in errors
     )
 
