@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from scherlok.alerter.exitcode import FAIL_ON_CRITICAL, fails_gate, normalize_fail_on
-from scherlok.connectors.base import BaseConnector
+from scherlok.connectors.base import STAT_MEAN, STAT_NULL_COUNT, BaseConnector, IncrementStats
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT
 from scherlok.detector.anomaly import detect_volume_anomalies
@@ -32,7 +33,15 @@ from scherlok.detector.nullability import detect_nullability_anomalies
 from scherlok.detector.schema_drift import detect_schema_drift
 from scherlok.detector.severity import Severity
 from scherlok.profiler.distribution import profile_distributions
-from scherlok.profiler.freshness import profile_freshness
+from scherlok.profiler.freshness import (
+    FRESHNESS_COLUMN,
+    FRESHNESS_SOURCE,
+    LAST_MODIFIED,
+    SOURCE_COLUMN,
+    _as_utc_datetime,
+    freshness_column,
+    profile_freshness,
+)
 from scherlok.profiler.schema import profile_schema
 from scherlok.profiler.volume import profile_volume
 from scherlok.store.sqlite import (
@@ -45,6 +54,8 @@ from scherlok.store.sqlite import (
 VOLUME_PROFILE = "volume"
 SCHEMA_PROFILE = "schema"
 FRESHNESS_PROFILE = "freshness"
+INCREMENT_PROFILE = "increment"
+INCREMENT_WATERMARK_PROFILE_PREFIX = "increment_watermark:"
 
 # Checks `inspect_table` can leave out (#110).
 CHECK_VOLUME = "volume"
@@ -106,10 +117,12 @@ class TableReading:
     schema: dict
     freshness: dict
     distributions: dict[str, dict] = field(default_factory=dict)
+    increment: dict | None = None
+    increment_watermarks: dict[str, dict] = field(default_factory=dict)
 
     def profiles(self) -> list[tuple[str, dict]]:
         """``(profile_type, data)`` pairs, in the order a run saves them."""
-        return [
+        profiles = [
             *(
                 (f"{DISTRIBUTION_PROFILE_PREFIX}{column}", profile)
                 for column, profile in self.distributions.items()
@@ -118,6 +131,13 @@ class TableReading:
             (SCHEMA_PROFILE, self.schema),
             (FRESHNESS_PROFILE, self.freshness),
         ]
+        if self.increment is not None:
+            profiles.append((INCREMENT_PROFILE, self.increment))
+        profiles.extend(
+            (f"{INCREMENT_WATERMARK_PROFILE_PREFIX}{column}", profile)
+            for column, profile in self.increment_watermarks.items()
+        )
+        return profiles
 
 
 def blocks_baseline(anomalies: list[dict]) -> bool:
@@ -130,9 +150,8 @@ def blocks_baseline(anomalies: list[dict]) -> bool:
 
 
 def save_reading(store: ProfileStore, table: str, reading: TableReading) -> None:
-    """Save every profile of ``reading``, making it the baseline of ``table``."""
-    for profile_type, data in reading.profiles():
-        store.save_profile(table, profile_type, data)
+    """Save every profile of ``reading`` atomically as the baseline of ``table``."""
+    store.save_profiles(table, reading.profiles())
 
 
 def profile_and_detect(
@@ -206,6 +225,7 @@ def inspect_table(
         anomalies.extend(detect_schema_drift(table, current_sch, stored_sch))
 
     current_fresh: dict = {}
+    stored_fresh: dict | None = None
     if CHECK_FRESHNESS not in skip:
         current_fresh = profile_freshness(
             connector, table, (current_sch or {}).get("columns")
@@ -213,6 +233,69 @@ def inspect_table(
         stored_fresh = store.get_latest_profile(table, FRESHNESS_PROFILE)
         if stored_fresh:
             anomalies.extend(detect_freshness_anomalies(table, current_fresh, stored_fresh))
+
+    current_increment: dict | None = None
+    increment_watermarks: dict[str, dict] = {}
+    increment_column = freshness_column((current_sch or {}).get("columns", []))
+    if increment_column is not None and CHECK_FRESHNESS not in skip:
+        watermark_type = _increment_watermark_profile_type(increment_column)
+        stored_watermark_profile = store.get_latest_profile(table, watermark_type)
+        previous_watermark = _stored_increment_watermark(
+            stored_watermark_profile,
+            increment_column,
+        )
+        if previous_watermark is None:
+            seeded_watermark = _seed_increment_watermark(
+                connector,
+                table,
+                increment_column,
+                current_fresh,
+            )
+            if seeded_watermark is not None:
+                increment_watermarks[increment_column] = _increment_watermark_profile(
+                    increment_column,
+                    seeded_watermark,
+                )
+        else:
+            stats = connector.get_table_stats(
+                table,
+                (current_sch or {}).get("columns", []),
+                freshness_column=increment_column,
+                after=previous_watermark,
+            )
+            next_watermark = (
+                _as_utc_datetime(stats.watermark)
+                if isinstance(stats, IncrementStats) and stats.row_count > 0
+                else None
+            )
+            if isinstance(stats, IncrementStats) and stats.row_count > 0 and next_watermark:
+                current_increment = _increment_profile(stats, increment_column)
+                increment_watermarks[increment_column] = _increment_watermark_profile(
+                    increment_column,
+                    next_watermark,
+                )
+                stored_increment = store.get_latest_profile(table, INCREMENT_PROFILE)
+                if stored_increment is not None:
+                    increment_history = store.get_profile_history(
+                        table,
+                        INCREMENT_PROFILE,
+                        days=None,
+                        limit=ADAPTIVE_HISTORY_LIMIT,
+                    )
+                    matching_history = _matching_increment_history(
+                        stored_increment,
+                        increment_history,
+                        increment_column,
+                    )
+                    if matching_history is not None:
+                        anomalies.extend(
+                            _increment_anomalies(
+                                table,
+                                current_increment,
+                                stored_increment,
+                                matching_history,
+                            )
+                        )
 
     columns = (current_sch or {}).get("columns", [])
     current_dists = profile_distributions(
@@ -264,7 +347,124 @@ def inspect_table(
         schema=current_sch,
         freshness=current_fresh,
         distributions=current_dists,
+        increment=current_increment,
+        increment_watermarks=increment_watermarks,
     )
+
+
+def _increment_watermark_profile_type(column: str) -> str:
+    return f"{INCREMENT_WATERMARK_PROFILE_PREFIX}{column}"
+
+
+def _stored_increment_watermark(
+    profile: dict | None,
+    freshness_column: str,
+) -> datetime | None:
+    """Return the saved UTC watermark only for the matching load-time column."""
+    if profile is None or profile.get(FRESHNESS_COLUMN) != freshness_column:
+        return None
+    return _as_utc_datetime(profile.get(LAST_MODIFIED))
+
+
+def _seed_increment_watermark(
+    connector: BaseConnector,
+    table: str,
+    freshness_column_name: str,
+    current_fresh: dict,
+) -> datetime | None:
+    """Establish a column-specific watermark without depending on metadata freshness."""
+    if (
+        current_fresh.get(FRESHNESS_SOURCE) == SOURCE_COLUMN
+        and current_fresh.get(FRESHNESS_COLUMN) == freshness_column_name
+    ):
+        return _as_utc_datetime(current_fresh.get(LAST_MODIFIED))
+    try:
+        latest = connector.get_latest_timestamp(table, freshness_column_name)
+    except Exception:
+        return None
+    return _as_utc_datetime(latest)
+
+
+def _increment_watermark_profile(freshness_column_name: str, watermark: datetime) -> dict:
+    return {
+        FRESHNESS_COLUMN: freshness_column_name,
+        LAST_MODIFIED: watermark.isoformat(),
+    }
+
+
+def _increment_profile(stats: IncrementStats, freshness_column: str) -> dict:
+    """Keep only aggregate row counts, NULL counts/rates, and numeric means."""
+    return {
+        "row_count": stats.row_count,
+        FRESHNESS_COLUMN: freshness_column,
+        "columns": {
+            name: {
+                "null_count": values[STAT_NULL_COUNT],
+                "null_rate": round(values[STAT_NULL_COUNT] / stats.row_count, 4),
+                "mean": values[STAT_MEAN],
+            }
+            for name, values in stats.columns.items()
+        },
+    }
+
+
+def _matching_increment_history(
+    stored: dict,
+    history: list[dict],
+    freshness_column: str,
+) -> list[dict] | None:
+    """Return history only when its latest profile uses the current watermark column."""
+    if stored.get(FRESHNESS_COLUMN) != freshness_column:
+        return None
+    return [
+        profile
+        for profile in history
+        if profile.get(FRESHNESS_COLUMN) == freshness_column
+    ]
+
+
+def _increment_anomalies(
+    table: str,
+    current: dict,
+    stored: dict,
+    history: list[dict],
+) -> list[dict]:
+    """Compare per-load aggregates with their prior median/MAD history."""
+    anomalies = detect_volume_anomalies(
+        table,
+        current,
+        stored,
+        history=history,
+    )
+    stored_columns = stored.get("columns", {})
+    for name, current_column in current.get("columns", {}).items():
+        stored_column = stored_columns.get(name)
+        if stored_column is None:
+            continue
+        column_history = [
+            profile["columns"][name]
+            for profile in history
+            if name in profile.get("columns", {})
+        ]
+        anomalies.extend(
+            detect_nullability_anomalies(
+                table,
+                name,
+                current_column,
+                stored_column,
+                history=column_history,
+            )
+        )
+        anomalies.extend(
+            detect_distribution_shift(
+                table,
+                name,
+                current_column,
+                stored_column,
+                history=column_history,
+            )
+        )
+    return anomalies
 
 
 def _sampled_volume_anomalies(table: str, current_vol: dict, stored_vol: dict) -> list[dict]:

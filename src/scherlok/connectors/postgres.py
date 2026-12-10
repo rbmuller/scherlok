@@ -1,5 +1,6 @@
 """PostgreSQL connector using psycopg2."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -106,10 +107,15 @@ class PostgresConnector(BaseConnector):
         parts = super()._table_name_parts(table)
         return [self.schema, *parts] if len(parts) == 1 else parts
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
         with self._cursor() as cur:
-            cur.execute(sql)
+            if parameters is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, parameters)
             return dict(cur.fetchone())
 
     def namespace(self) -> RelationNamespace:

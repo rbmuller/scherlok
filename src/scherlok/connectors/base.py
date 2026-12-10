@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 # Keys of `get_key_stats`. Counts only: a key value is never read back.
@@ -38,6 +38,16 @@ _UNMATCHED_KEYS = "unmatched_keys"
 _SUM_ALIAS = "sum_{}"
 _LATEST_ALIAS = "latest"
 TABLE_STATS_CHUNK_SIZE = 50
+INCREMENT_ROW_COUNT = "increment_row_count"
+INCREMENT_WATERMARK = "increment_watermark"
+INCREMENT_NULL_COUNT_ALIAS = "increment_null_count_{}"
+INCREMENT_MEAN_ALIAS = "increment_mean_{}"
+NUMERIC_TYPE_NAMES = frozenset({
+    "bigint", "bigserial", "bignum", "bignumeric", "decimal", "double", "float", "float4",
+    "float8", "float64", "hugeint", "int", "int2", "int4", "int8", "int64", "integer",
+    "mediumint", "number", "numeric", "real", "serial", "smallint", "tinyint", "ubigint",
+    "uhugeint", "uinteger", "usmallint", "utinyint",
+})
 
 
 @dataclass(frozen=True)
@@ -49,6 +59,25 @@ class RelationNamespace:
 
 
 UNKNOWN_NAMESPACE = RelationNamespace()
+
+
+@dataclass(frozen=True)
+class IncrementStats:
+    """Aggregate statistics for rows newer than a table's previous watermark."""
+
+    row_count: int
+    columns: dict[str, dict[str, int | float | None]]
+    watermark: date | datetime | None
+
+
+def is_numeric_type(data_type: object) -> bool:
+    """Whether warehouse metadata describes a scalar numeric column."""
+    if not isinstance(data_type, str):
+        return False
+    normalized = data_type.strip().lower().split("(", 1)[0].strip()
+    if data_type.strip().lower().startswith("tinyint(1)"):
+        return False
+    return normalized.split()[0] in NUMERIC_TYPE_NAMES if normalized else False
 
 
 class InvalidTableNameError(ValueError):
@@ -125,14 +154,93 @@ class BaseConnector(ABC):
         """
         ...
 
-    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+    def get_table_stats(
+        self,
+        table: str,
+        columns: Sequence[dict],
+        *,
+        freshness_column: str | None = None,
+        after: datetime | None = None,
+    ) -> dict[str, dict] | IncrementStats:
         """Return aggregate statistics for every named column in ``table``.
 
         The default preserves compatibility for connectors without a batched
         implementation. Connectors may override this to run one query per
-        chunk of columns.
+        chunk of columns. With both ``freshness_column`` and ``after``, return
+        one aggregate profile of rows strictly newer than ``after``.
         """
+        if freshness_column is not None or after is not None:
+            if freshness_column is None or after is None:
+                raise ValueError("freshness_column and after must be provided together")
+            return self._get_increment_stats(table, columns, freshness_column, after)
         return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
+
+    def _get_increment_stats(
+        self,
+        table: str,
+        columns: Sequence[dict],
+        freshness_column: str,
+        after: datetime,
+    ) -> IncrementStats:
+        """Profile new rows in one query without returning values from rows."""
+        quoted_freshness_column = self._quote_column(freshness_column)
+        aggregates = [
+            f"COUNT(*) AS {INCREMENT_ROW_COUNT}",
+            f"MAX({quoted_freshness_column}) AS {INCREMENT_WATERMARK}",
+        ]
+        aliases: list[tuple[str, str, str | None]] = []
+        for index, column in enumerate(columns):
+            name = column["name"]
+            quoted_column = self._quote_column(name)
+            null_alias = INCREMENT_NULL_COUNT_ALIAS.format(index)
+            aggregates.append(f"COUNT(*) - COUNT({quoted_column}) AS {null_alias}")
+            mean_alias = None
+            if is_numeric_type(column.get("type")):
+                mean_alias = INCREMENT_MEAN_ALIAS.format(index)
+                aggregates.append(f"AVG({quoted_column}) AS {mean_alias}")
+            aliases.append((name, null_alias, mean_alias))
+
+        sql = (
+            f"SELECT {', '.join(aggregates)} FROM {self._quote_listed_table(table)} "
+            f"WHERE {quoted_freshness_column} > {self._parameter_placeholder()}"
+        )
+        freshness_type = next(
+            (column.get("type") for column in columns if column["name"] == freshness_column),
+            None,
+        )
+        row = self._fetch_one(
+            sql,
+            (self._increment_watermark_parameter(after, freshness_type),),
+        )
+        row_count = int(row.get(INCREMENT_ROW_COUNT) or 0)
+        stats: dict[str, dict[str, int | float | None]] = {}
+        for name, null_alias, mean_alias in aliases:
+            raw_mean = row.get(mean_alias) if mean_alias else None
+            stats[name] = {
+                STAT_NULL_COUNT: int(row.get(null_alias) or 0),
+                STAT_MEAN: float(raw_mean) if raw_mean is not None else None,
+            }
+        return IncrementStats(
+            row_count=row_count,
+            columns=stats,
+            watermark=row.get(INCREMENT_WATERMARK),
+        )
+
+    def _increment_watermark_parameter(
+        self, watermark: datetime, data_type: object
+    ) -> date | datetime:
+        """Match the bound value type to a column while preserving UTC meaning."""
+        normalized = str(data_type or "").strip().lower()
+        if normalized == "date":
+            return watermark.date()
+        if _has_time_zone(normalized):
+            return watermark
+        return watermark.replace(tzinfo=None)
+
+    def _parameter_placeholder(self) -> str:
+        """Placeholder for one bound freshness value in this connector's SQL."""
+        return "%s"
+
 
     @abstractmethod
     def get_last_modified(self, table: str) -> datetime | None:
@@ -184,7 +292,9 @@ class BaseConnector(ABC):
         """Return one identifier quoted in this connector's SQL dialect."""
         raise NotImplementedError(f"{type(self).__name__} does not support reconcile")
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by lower-case column alias."""
         raise NotImplementedError(f"{type(self).__name__} does not support reconcile")
 
@@ -278,3 +388,12 @@ class BaseConnector(ABC):
             ") AS u"
         )
         return int(row[_UNMATCHED_KEYS])
+
+
+def _has_time_zone(data_type: str) -> bool:
+    return (
+        "with time zone" in data_type
+        or data_type.endswith("timestamptz")
+        or data_type.endswith("_ltz")
+        or data_type.endswith("_tz")
+    )

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Increment profiles for append-only tables** — full-table profiles can mute changes in one incoming batch on a large cumulative table. When a supported load-time column exists, independently of the normal freshness source, Scherlok aggregates rows newer than that column's watermark and compares their row count, NULL rates and numeric means with prior increments using the median and median absolute deviation. One filtered query returns both aggregates and the next watermark, so rows arriving during that query are not counted twice. The first run seeds the watermark; empty increments do not enter the profile history. Rows with a NULL load-time value are excluded from increments but remain in cumulative profiles. Tables without a load-time column retain their existing behavior. ([#155](https://github.com/rbmuller/scherlok/issues/155))
+
 ### Changed
 - **Table-level column profiling** — distribution profiles keep the same aggregate values, but DuckDB and BigQuery now collect up to 50 columns per query; the row count is reused from the table's volume profile. Other connectors use the compatible per-column fallback until their batched implementations land. ([#164](https://github.com/rbmuller/scherlok/issues/164))
 - **Severity in `scherlok status`** — the Last Anomaly cell now shows the severity alongside each table's latest anomaly. Closes #102.

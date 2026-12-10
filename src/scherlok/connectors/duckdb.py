@@ -23,6 +23,7 @@ from scherlok.connectors.base import (
     STAT_STDDEV_ALIAS,
     TABLE_STATS_CHUNK_SIZE,
     BaseConnector,
+    IncrementStats,
     RelationNamespace,
     quote_ansi_identifier,
 )
@@ -53,6 +54,8 @@ NUMERIC_DATA_TYPES = {
 
 class DuckDBConnector(BaseConnector):
     """Connector for local DuckDB databases."""
+
+    INCREMENT_PARAMETER_PLACEHOLDER = "?"
 
     def __init__(self, connection_string: str) -> None:
         super().__init__(connection_string)
@@ -104,9 +107,15 @@ class DuckDBConnector(BaseConnector):
         """Quote a DuckDB identifier."""
         return quote_ansi_identifier(identifier)
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
-        cursor = self._conn.execute(sql)
+        cursor = (
+            self._conn.execute(sql, parameters)
+            if parameters is not None
+            else self._conn.execute(sql)
+        )
         names = [description[0] for description in cursor.description]
         return dict(zip(names, cursor.fetchone(), strict=True))
 
@@ -179,8 +188,23 @@ class DuckDBConnector(BaseConnector):
 
         return stats
 
-    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+    def get_table_stats(
+        self,
+        table: str,
+        columns: Sequence[dict],
+        *,
+        freshness_column: str | None = None,
+        after: datetime | None = None,
+    ) -> dict[str, dict] | IncrementStats:
         """Calculate column statistics in one query per chunk of columns."""
+        if freshness_column is not None or after is not None:
+            return BaseConnector.get_table_stats(
+                self,
+                table,
+                columns,
+                freshness_column=freshness_column,
+                after=after,
+            )
         result: dict[str, dict] = {}
         quoted_table = self._quote_listed_table(table)
 
@@ -240,6 +264,9 @@ class DuckDBConnector(BaseConnector):
                 }
 
         return result
+
+    def _parameter_placeholder(self) -> str:
+        return self.INCREMENT_PARAMETER_PLACEHOLDER
 
     def get_latest_timestamp(self, table: str, column: str) -> Any:
         """``MAX(column)`` as a UTC timestamp without time zone; a DATE becomes its midnight."""

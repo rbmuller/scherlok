@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from scherlok.connectors.base import (
@@ -19,6 +19,7 @@ from scherlok.connectors.base import (
     TABLE_NAME_SEPARATOR,
     TABLE_STATS_CHUNK_SIZE,
     BaseConnector,
+    IncrementStats,
     RelationNamespace,
 )
 
@@ -196,9 +197,25 @@ class BigQueryConnector(BaseConnector):
         first_line = msg.splitlines()[0] if msg else "unknown error"
         return first_line
 
-    def _query(self, sql: str) -> list[dict]:
+    def _query(
+        self,
+        sql: str,
+        query_parameters: Sequence[tuple[str, str, Any]] | None = None,
+    ) -> list[dict]:
         """Execute a query and return results as list of dicts."""
-        result = self._client.query(sql).result()
+        if query_parameters is None:
+            job = self._client.query(sql)
+        else:
+            from google.cloud import bigquery
+
+            job_config = bigquery.QueryJobConfig(
+                query_parameters=[
+                    bigquery.ScalarQueryParameter(name, data_type, value)
+                    for name, data_type, value in query_parameters
+                ]
+            )
+            job = self._client.query(sql, job_config=job_config)
+        result = job.result()
         return [dict(row) for row in result]
 
     @staticmethod
@@ -234,9 +251,24 @@ class BigQueryConnector(BaseConnector):
         defaults = [self._project, self._dataset][: self.MAX_TABLE_NAME_PARTS - len(parts)]
         return [*defaults, *parts]
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
-        return self._query(sql)[0]
+        query_parameters = (
+            [
+                (
+                    "increment_after",
+                    _bigquery_parameter_type(parameters[0]),
+                    parameters[0],
+                )
+            ]
+            if parameters is not None
+            else None
+        )
+        if query_parameters is None:
+            return self._query(sql)[0]
+        return self._query(sql, query_parameters)[0]
 
     def namespace(self) -> RelationNamespace:
         """The project and dataset of the connection string."""
@@ -379,8 +411,23 @@ class BigQueryConnector(BaseConnector):
 
         return stats
 
-    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+    def get_table_stats(
+        self,
+        table: str,
+        columns: Sequence[dict],
+        *,
+        freshness_column: str | None = None,
+        after: datetime | None = None,
+    ) -> dict[str, dict] | IncrementStats:
         """Calculate statistics in one billed query per chunk of columns."""
+        if freshness_column is not None or after is not None:
+            return BaseConnector.get_table_stats(
+                self,
+                table,
+                columns,
+                freshness_column=freshness_column,
+                after=after,
+            )
         result: dict[str, dict] = {}
         fqn = self._quote_dataset_table(table)
 
@@ -491,6 +538,16 @@ class BigQueryConnector(BaseConnector):
 
         return result
 
+    def _parameter_placeholder(self) -> str:
+        return "@increment_after"
+
+    def _increment_watermark_parameter(
+        self, watermark: datetime, data_type: object
+    ) -> date | datetime:
+        if str(data_type or "").strip().upper() == "TIMESTAMP":
+            return watermark.astimezone(timezone.utc)
+        return super()._increment_watermark_parameter(watermark, data_type)
+
     def get_last_modified(self, table: str) -> datetime | None:
         """Return last modification time from __TABLES__ metadata."""
         sql = (
@@ -508,3 +565,11 @@ class BigQueryConnector(BaseConnector):
         except Exception:
             pass
         return None
+
+
+def _bigquery_parameter_type(value: object) -> str:
+    if isinstance(value, datetime):
+        return "TIMESTAMP" if value.tzinfo is not None else "DATETIME"
+    if isinstance(value, date):
+        return "DATE"
+    raise TypeError(f"Unsupported increment watermark type: {type(value).__name__}")

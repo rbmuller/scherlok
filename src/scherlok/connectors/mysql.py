@@ -1,5 +1,6 @@
 """MySQL connector using pymysql."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -100,10 +101,15 @@ class MySQLConnector(BaseConnector):
         """In MySQL a schema is a database; dbt names it as the schema."""
         return RelationNamespace(schema=self._database())
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
         with self._cursor() as cur:
-            cur.execute(sql)
+            if parameters is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, parameters)
             return dict(cur.fetchone())
 
     def list_tables(self) -> list[str]:

@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -311,18 +311,38 @@ class ProfileStore:
 
     def save_profile(self, table_name: str, profile_type: str, data: dict) -> None:
         """Save a profile snapshot to the store."""
-        self._conn.execute(
+        self.save_profiles(table_name, [(profile_type, data)])
+
+    def save_profiles(
+        self,
+        table_name: str,
+        profiles: Sequence[tuple[str, dict]],
+    ) -> None:
+        """Save related profile snapshots as one all-or-nothing transaction."""
+        if not profiles:
+            return
+
+        insert_sql = (
             f"INSERT INTO profiles (table_name, profile_type, data, created_at, {SCOPE_COLUMN}) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                table_name,
-                profile_type,
-                json.dumps(data, default=str),
-                datetime.now(timezone.utc).isoformat(),
-                self._scope,
-            ),
+            "VALUES (?, ?, ?, ?, ?)"
         )
-        self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for profile_type, data in profiles:
+                self._conn.execute(
+                    insert_sql,
+                    (
+                        table_name,
+                        profile_type,
+                        json.dumps(data, default=str),
+                        datetime.now(timezone.utc).isoformat(),
+                        self._scope,
+                    ),
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def get_latest_profile(self, table_name: str, profile_type: str) -> dict[str, Any] | None:
         """Get the most recent profile for a table and type."""

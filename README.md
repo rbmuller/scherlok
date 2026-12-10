@@ -104,7 +104,7 @@ $ scherlok investigate
   Done. Profiles saved.
 ```
 
-Scherlok profiles every table: row counts, column types, NULL rates, value distributions, freshness cadence, cardinality. Stores everything locally in SQLite, as aggregates only: no value from your rows is saved ([what Scherlok stores](https://rbmuller.github.io/scherlok/getting-started/#what-scherlok-stores)).
+Scherlok profiles every table: row counts, column types, NULL rates, value distributions, freshness cadence, cardinality. When a supported load-time column is present, it also profiles aggregates for rows newer than the previous watermark, whether freshness comes from that column or metadata. Profiles stay in SQLite and contain aggregates only: no row values are saved ([what Scherlok stores](https://rbmuller.github.io/scherlok/getting-started/#what-scherlok-stores)).
 
 ### 2. `watch` — Detect anomalies
 
