@@ -5,7 +5,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from scherlok.profiler.distribution import profile_distribution
+from scherlok.connectors.base import BaseConnector
+from scherlok.profiler.distribution import profile_distribution, profile_distributions
 from scherlok.profiler.freshness import (
     FRESHNESS_COLUMN,
     FRESHNESS_SOURCE,
@@ -103,6 +104,60 @@ def test_profile_distribution_zero_rows():
     }
     result = profile_distribution(connector, "empty_table", "col")
     assert result["null_rate"] == 0.0
+
+
+def test_profile_distributions_uses_table_stats_and_supplied_row_count():
+    connector = _mock_connector()
+    connector.get_table_stats.return_value = {
+        "score": {"mean": 50.5, "stddev": 10.2, "null_count": 5, "distinct_count": 95}
+    }
+
+    result = profile_distributions(
+        connector, "users", [{"name": "score", "type": "numeric"}], row_count=200
+    )
+
+    assert result == {
+        "score": {
+            "mean": 50.5,
+            "stddev": 10.2,
+            "null_count": 5,
+            "null_rate": 0.025,
+            "distinct_count": 95,
+        }
+    }
+    connector.get_table_stats.assert_called_once_with(
+        "users", [{"name": "score", "type": "numeric"}]
+    )
+    connector.get_row_count.assert_not_called()
+
+
+def test_base_connector_table_stats_falls_back_to_column_stats():
+    class LegacyConnector(BaseConnector):
+        def connect(self):
+            return True
+
+        def list_tables(self):
+            return ["users"]
+
+        def get_row_count(self, table):
+            return 2
+
+        def get_columns(self, table):
+            return []
+
+        def get_column_stats(self, table, column):
+            return {"null_count": 0, "distinct_count": 2, "mean": None, "stddev": None}
+
+        def get_last_modified(self, table):
+            return None
+
+    connector = LegacyConnector("test://")
+    columns = [{"name": "email"}, {"name": "name"}]
+
+    assert connector.get_table_stats("users", columns) == {
+        "email": {"null_count": 0, "distinct_count": 2, "mean": None, "stddev": None},
+        "name": {"null_count": 0, "distinct_count": 2, "mean": None, "stddev": None},
+    }
 
 
 def test_profile_freshness_returns_last_modified():

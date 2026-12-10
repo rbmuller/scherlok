@@ -72,7 +72,7 @@ from scherlok.explainer import (
 from scherlok.output import error as out_error
 from scherlok.output import get_console, is_quiet, is_verbose, verbose_info
 from scherlok.output import info as out_info
-from scherlok.profiler.distribution import profile_distribution
+from scherlok.profiler.distribution import profile_distributions
 from scherlok.profiler.freshness import profile_freshness
 from scherlok.profiler.schema import profile_schema
 from scherlok.profiler.volume import profile_volume
@@ -471,8 +471,10 @@ def investigate(
             fresh = profile_freshness(connector, table, sch.get("columns"))
             store.save_profile(table, "freshness", fresh)
 
-            for col in sch.get("columns", []):
-                dist = profile_distribution(connector, table, col["name"])
+            columns = sch.get("columns", [])
+            distributions = profile_distributions(connector, table, columns, vol["row_count"])
+            for col in columns:
+                dist = distributions[col["name"]]
                 store.save_profile(table, f"distribution:{col['name']}", dist)
 
             verbose_info(

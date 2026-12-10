@@ -47,6 +47,9 @@ class FakeConnector:
             "distinct_count": 100,
         }
 
+    def get_table_stats(self, table, columns):
+        return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
+
     def get_last_modified(self, table):
         return datetime.now(timezone.utc)
 

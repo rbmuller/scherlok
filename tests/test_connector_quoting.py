@@ -295,18 +295,29 @@ def test_bigquery_latest_timestamp_reads_the_dataset_table():
 
 
 def test_bigquery_column_stats_escape_hostile_names():
-    connector = _bigquery([[NULL_AND_DISTINCT_ROW], [MEAN_AND_STDDEV_ROW]])
+    connector = _bigquery(
+        [
+            [{"column_name": HOSTILE_COLUMN, "data_type": "INT64", "is_nullable": "YES"}],
+            [NULL_AND_DISTINCT_ROW],
+            [MEAN_AND_STDDEV_ROW],
+        ]
+    )
 
     connector.get_column_stats(HOSTILE_TABLE, HOSTILE_COLUMN)
 
     assert _executed(connector._query) == [
         (
+            "SELECT column_name, data_type, is_nullable "
+            "FROM `proj`.`ds`.INFORMATION_SCHEMA.COLUMNS "
+            f"WHERE table_name = {BIGQUERY_TABLE_STRING} ORDER BY ordinal_position",
+        ),
+        (
             f"SELECT   COUNTIF({BIGQUERY_COLUMN} IS NULL) AS null_count, "
             f"  COUNT(DISTINCT {BIGQUERY_COLUMN}) AS distinct_count FROM {BIGQUERY_TABLE}",
         ),
         (
-            f"SELECT   AVG(CAST({BIGQUERY_COLUMN} AS FLOAT64)) AS mean, "
-            f"  STDDEV(CAST({BIGQUERY_COLUMN} AS FLOAT64)) AS stddev FROM {BIGQUERY_TABLE}",
+            f"SELECT AVG(CAST({BIGQUERY_COLUMN} AS FLOAT64)) AS mean, "
+            f"STDDEV(CAST({BIGQUERY_COLUMN} AS FLOAT64)) AS stddev FROM {BIGQUERY_TABLE}",
         ),
     ]
 

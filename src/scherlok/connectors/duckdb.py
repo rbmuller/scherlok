@@ -1,5 +1,6 @@
 """DuckDB connector using duckdb."""
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -8,17 +9,46 @@ try:
     import duckdb
 except ImportError as exc:
     raise ImportError(
-        "duckdb is required for the DuckDB connector. "
-        "Install it with: pip install scherlok[duckdb]"
+        "duckdb is required for the DuckDB connector. Install it with: pip install scherlok[duckdb]"
     ) from exc
 
-from scherlok.connectors.base import BaseConnector, RelationNamespace, quote_ansi_identifier
+from scherlok.connectors.base import (
+    STAT_DISTINCT_COUNT,
+    STAT_DISTINCT_COUNT_ALIAS,
+    STAT_MEAN,
+    STAT_MEAN_ALIAS,
+    STAT_NULL_COUNT,
+    STAT_NULL_COUNT_ALIAS,
+    STAT_STDDEV,
+    STAT_STDDEV_ALIAS,
+    TABLE_STATS_CHUNK_SIZE,
+    BaseConnector,
+    RelationNamespace,
+    quote_ansi_identifier,
+)
 
 # The only schema `list_tables` reads.
 MAIN_SCHEMA = "main"
 # A TIMESTAMPTZ value needs pytz to reach Python, which Scherlok doesn't
 # install; cast to TIMESTAMP in a UTC session, it arrives as UTC wall time.
 SET_UTC_SESSION_SQL = "SET TimeZone = 'UTC'"
+NUMERIC_DATA_TYPES = {
+    "TINYINT",
+    "SMALLINT",
+    "INTEGER",
+    "BIGINT",
+    "HUGEINT",
+    "UTINYINT",
+    "USMALLINT",
+    "UINTEGER",
+    "UBIGINT",
+    "UHUGEINT",
+    "BIGNUM",
+    "FLOAT",
+    "REAL",
+    "DOUBLE",
+    "DECIMAL",
+}
 
 
 class DuckDBConnector(BaseConnector):
@@ -127,27 +157,89 @@ class DuckDBConnector(BaseConnector):
 
         row = self._conn.execute(
             f"SELECT "
-            f"  COUNT(*) - COUNT({quoted_column}) AS null_count, "
-            f"  COUNT(DISTINCT {quoted_column}) AS distinct_count "
+            f"  COUNT(*) - COUNT({quoted_column}) AS {STAT_NULL_COUNT}, "
+            f"  COUNT(DISTINCT {quoted_column}) AS {STAT_DISTINCT_COUNT} "
             f"FROM {quoted_table}"
         ).fetchone()
-        stats["null_count"] = int(row[0] or 0)
-        stats["distinct_count"] = int(row[1] or 0)
+        stats[STAT_NULL_COUNT] = int(row[0] or 0)
+        stats[STAT_DISTINCT_COUNT] = int(row[1] or 0)
 
         try:
             num_row = self._conn.execute(
                 f"SELECT "
-                f"  AVG({quoted_column}) AS mean, "
-                f"  STDDEV_SAMP({quoted_column}) AS stddev "
+                f"  AVG({quoted_column}) AS {STAT_MEAN}, "
+                f"  STDDEV_SAMP({quoted_column}) AS {STAT_STDDEV} "
                 f"FROM {quoted_table}"
             ).fetchone()
-            stats["mean"] = float(num_row[0]) if num_row[0] is not None else None
-            stats["stddev"] = float(num_row[1]) if num_row[1] is not None else None
+            stats[STAT_MEAN] = float(num_row[0]) if num_row[0] is not None else None
+            stats[STAT_STDDEV] = float(num_row[1]) if num_row[1] is not None else None
         except duckdb.Error:
-            stats["mean"] = None
-            stats["stddev"] = None
+            stats[STAT_MEAN] = None
+            stats[STAT_STDDEV] = None
 
         return stats
+
+    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+        """Calculate column statistics in one query per chunk of columns."""
+        result: dict[str, dict] = {}
+        quoted_table = self._quote_listed_table(table)
+
+        for start in range(0, len(columns), TABLE_STATS_CHUNK_SIZE):
+            chunk = columns[start : start + TABLE_STATS_CHUNK_SIZE]
+            aggregates: list[str] = []
+            aliases: list[tuple[str, str, str, str | None, str | None]] = []
+
+            for index, column in enumerate(chunk):
+                name = column["name"]
+                quoted_column = self._quote_identifier(name)
+                null_alias = STAT_NULL_COUNT_ALIAS.format(index)
+                distinct_alias = STAT_DISTINCT_COUNT_ALIAS.format(index)
+                aggregates.extend(
+                    [
+                        f"COUNT(*) - COUNT({quoted_column}) AS {null_alias}",
+                        f"COUNT(DISTINCT {quoted_column}) AS {distinct_alias}",
+                    ]
+                )
+                mean_alias = stddev_alias = None
+                data_type = str(column.get("type", "")).strip().upper()
+                base_type = data_type.split("(", 1)[0].strip()
+                if "[" not in data_type and base_type in NUMERIC_DATA_TYPES:
+                    mean_alias = STAT_MEAN_ALIAS.format(index)
+                    stddev_alias = STAT_STDDEV_ALIAS.format(index)
+                    aggregates.extend(
+                        [
+                            f"AVG({quoted_column}) AS {mean_alias}",
+                            f"STDDEV_SAMP({quoted_column}) AS {stddev_alias}",
+                        ]
+                    )
+                aliases.append((name, null_alias, distinct_alias, mean_alias, stddev_alias))
+
+            try:
+                row = self._fetch_one(f"SELECT {', '.join(aggregates)} FROM {quoted_table}")
+            except duckdb.Error:
+                # One unsupported or exceptional aggregate must not discard
+                # the other columns in the chunk. The single-column path
+                # already preserves counts when a numeric moment fails.
+                for name, *_ in aliases:
+                    result[name] = self.get_column_stats(table, name)
+                continue
+            for name, null_alias, distinct_alias, mean_alias, stddev_alias in aliases:
+                result[name] = {
+                    STAT_NULL_COUNT: int(row[null_alias] or 0),
+                    STAT_DISTINCT_COUNT: int(row[distinct_alias] or 0),
+                    STAT_MEAN: (
+                        float(row[mean_alias])
+                        if mean_alias and row[mean_alias] is not None
+                        else None
+                    ),
+                    STAT_STDDEV: (
+                        float(row[stddev_alias])
+                        if stddev_alias and row[stddev_alias] is not None
+                        else None
+                    ),
+                }
+
+        return result
 
     def get_latest_timestamp(self, table: str, column: str) -> Any:
         """``MAX(column)`` as a UTC timestamp without time zone; a DATE becomes its midnight."""

@@ -383,6 +383,9 @@ class FakeConnector:
     def get_column_stats(self, table: str, column: str) -> dict:
         return {"mean": 50.0, "stddev": 29.0, "null_count": 0, "distinct_count": self.row_count}
 
+    def get_table_stats(self, table: str, columns: list[dict]) -> dict[str, dict]:
+        return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
+
     def get_last_modified(self, table: str) -> datetime:
         return self.last_modified
 

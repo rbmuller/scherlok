@@ -31,7 +31,7 @@ from scherlok.detector.new_table import (
 from scherlok.detector.nullability import detect_nullability_anomalies
 from scherlok.detector.schema_drift import detect_schema_drift
 from scherlok.detector.severity import Severity
-from scherlok.profiler.distribution import profile_distribution
+from scherlok.profiler.distribution import profile_distributions
 from scherlok.profiler.freshness import profile_freshness
 from scherlok.profiler.schema import profile_schema
 from scherlok.profiler.volume import profile_volume
@@ -214,11 +214,13 @@ def inspect_table(
         if stored_fresh:
             anomalies.extend(detect_freshness_anomalies(table, current_fresh, stored_fresh))
 
-    current_dists: dict[str, dict] = {}
-    for col in (current_sch or {}).get("columns", []):
+    columns = (current_sch or {}).get("columns", [])
+    current_dists = profile_distributions(
+        connector, table, columns, current_vol["row_count"]
+    )
+    for col in columns:
         col_name = col["name"]
-        current_dist = profile_distribution(connector, table, col_name)
-        current_dists[col_name] = current_dist
+        current_dist = current_dists[col_name]
         distribution_history = None
         if not sampled:
             distribution_history = store.get_profile_history(

@@ -61,13 +61,13 @@ BigQuery charges by bytes scanned. **An `investigate` run is not free** — know
 | Query | Source | Billed? |
 |-------|--------|---------|
 | `SELECT COUNT(*) AS cnt FROM <fqn>` | full table scan | **Yes — scans all rows** |
-| Schema metadata | `INFORMATION_SCHEMA.COLUMNS` | No (metadata) |
-| Last-modified | `__TABLES__` metadata | No |
-| Per column: `COUNTIF(... IS NULL)`, `COUNT(DISTINCT ...)` | scans that column | **Yes** |
-| Per column: `AVG`, `STDDEV` | scans that column | **Yes** |
-| Per column: the `COUNT(*)` above again, for the NULL rate | same as the row count | **Yes** |
+| Schema metadata | `INFORMATION_SCHEMA.COLUMNS` | Not a table-data scan; on-demand query processing has a **10 MB minimum** and the results are **not cached**. Capacity pricing consumes slots. |
+| Last-modified | `__TABLES__` metadata | Metadata query; count it as a query and check its processing charges in BigQuery job details. |
+| Per chunk of up to 50 columns: `COUNTIF(... IS NULL)`, `COUNT(DISTINCT ...)`, `AVG`, `STDDEV` for numeric columns | scans those columns | **Yes** |
 
-For **T** monitored tables averaging **C** columns each: ~`T + 3·T·C` billed scans per `investigate` / `watch`. T is every table of the dataset unless `scherlok connect --table` names some. A 10-table dataset with 100-column-wide tables ≈ 3,010 queries. Most are tiny because they read a single column, but plan accordingly.
+For **T** monitored tables averaging **C** columns each, a successful run uses about `T + T·ceil(C/50)` data-statistics queries: one row-count query per table and one distribution query per 50-column chunk. Each table also has a schema query and a last-modified metadata query, so this is not the total query count or a cost estimate. On-demand `INFORMATION_SCHEMA` queries incur a minimum 10 MB processing charge and are not cached; capacity-based pricing consumes slots. See [Google's INFORMATION_SCHEMA pricing notes](https://cloud.google.com/bigquery/docs/information-schema-intro#pricing).
+
+If a chunk query fails with a BigQuery `BadRequest` (for example, because of an unsupported type), Scherlok retries that chunk through per-column queries. A failing chunk can therefore use up to two queries per column, plus an extra query for a column whose distinct count is unsupported. Tables with nested or repeated types can cost more than the successful-run estimate above.
 
 **Recommendations for production:**
 

@@ -1,5 +1,7 @@
 """Column distribution profiling — mean, stddev, nulls, cardinality."""
 
+from collections.abc import Sequence
+
 from scherlok.connectors.base import BaseConnector
 
 
@@ -14,6 +16,24 @@ def profile_distribution(connector: BaseConnector, table: str, column: str) -> d
     """
     stats = connector.get_column_stats(table, column)
     row_count = connector.get_row_count(table)
+    return _distribution_from_stats(stats, row_count)
+
+
+def profile_distributions(
+    connector: BaseConnector, table: str, columns: Sequence[dict], row_count: int
+) -> dict[str, dict]:
+    """Profile all columns using a connector's table-level aggregate query."""
+    if not columns:
+        return {}
+
+    stats_by_column = connector.get_table_stats(table, columns)
+    return {
+        column["name"]: _distribution_from_stats(stats_by_column[column["name"]], row_count)
+        for column in columns
+    }
+
+
+def _distribution_from_stats(stats: dict, row_count: int) -> dict:
     null_rate = stats["null_count"] / row_count if row_count > 0 else 0.0
 
     return {

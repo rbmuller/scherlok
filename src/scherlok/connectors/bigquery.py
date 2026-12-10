@@ -1,9 +1,26 @@
 """BigQuery connector using google-cloud-bigquery."""
 
+import re
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from scherlok.connectors.base import TABLE_NAME_SEPARATOR, BaseConnector, RelationNamespace
+from scherlok.connectors.base import (
+    STAT_DISTINCT_COUNT,
+    STAT_DISTINCT_COUNT_ALIAS,
+    STAT_INVALID_NUMERIC_COUNT,
+    STAT_INVALID_NUMERIC_COUNT_ALIAS,
+    STAT_MEAN,
+    STAT_MEAN_ALIAS,
+    STAT_NULL_COUNT,
+    STAT_NULL_COUNT_ALIAS,
+    STAT_STDDEV,
+    STAT_STDDEV_ALIAS,
+    TABLE_NAME_SEPARATOR,
+    TABLE_STATS_CHUNK_SIZE,
+    BaseConnector,
+    RelationNamespace,
+)
 
 _BACKSLASH = "\\"
 _BACKTICK = "`"
@@ -12,6 +29,77 @@ _SINGLE_QUOTE = "'"
 # Metadata of the connection's dataset, read by `get_columns` and `get_last_modified`.
 _COLUMNS_VIEW = "INFORMATION_SCHEMA.COLUMNS"
 _TABLES_METADATA = "__TABLES__"
+NUMERIC_DATA_TYPES = {"INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC"}
+NON_GROUPABLE_DISTINCT_TYPES = {"GEOGRAPHY", "JSON"}
+_NON_GROUPABLE_NESTED_TYPE = re.compile(r"(?:\bARRAY\s*<|\bJSON(?=\s*[,>])|\bGEOGRAPHY(?=\s*[,>]))")
+_INVALID_GROUPING_TYPE = re.compile(
+    r"(?:grouping by expressions of type .+ is not allowed|"
+    r"\b(?:not groupable|must be groupable)\b|"
+    r"\binvalid cast from .+ to .+|"
+    r"\b(?:cannot|can't) cast .+ to .+|"
+    r"\btype\b.+\b(?:cannot|can't|is not allowed|is not supported)\b"
+    r".+\b(?:distinct|group|grouping)\b|"
+    r"\bdistinct\b.+\b(?:not allowed|not supported|cannot|can't)\b.+\btype\b)",
+    re.IGNORECASE,
+)
+_NUMERIC_AVG_OVERFLOW = re.compile(
+    r"(?:\bError in AVG aggregation:\s*(?:numeric|floating[- ]point) overflow\b|"
+    r"\b(?:numeric|floating[- ]point) overflow (?:in|during) AVG\b)",
+    re.IGNORECASE,
+)
+
+
+def _normalized_data_type(data_type: Any) -> str:
+    """Return the base type without BigQuery's optional precision parameters."""
+    return str(data_type or "").split("(", 1)[0].strip().upper()
+
+
+def _has_non_groupable_distinct_type(data_type: str) -> bool:
+    """Whether a type cannot safely appear in ``COUNT(DISTINCT ...)``."""
+    normalized = data_type.strip().upper()
+    return normalized in NON_GROUPABLE_DISTINCT_TYPES or bool(
+        _NON_GROUPABLE_NESTED_TYPE.search(normalized)
+    )
+
+
+def _bigquery_bad_request_errors(error: Exception) -> list[Mapping[str, Any]]:
+    """Return BigQuery ErrorProto entries from an API-core BadRequest."""
+    try:
+        from google.api_core.exceptions import BadRequest
+    except ImportError:
+        return []
+    if not isinstance(error, BadRequest):
+        return []
+
+    errors = getattr(error, "errors", ())
+    if not errors or any(not isinstance(detail, Mapping) for detail in errors):
+        return []
+    return list(errors)
+
+
+def _is_unsupported_type_bad_request(error: Exception) -> bool:
+    """Whether BigQuery rejected an operation because a type is unsupported."""
+    errors = _bigquery_bad_request_errors(error)
+    return bool(errors) and all(
+        detail.get("reason") == "invalidQuery"
+        and _INVALID_GROUPING_TYPE.search(str(detail.get("message", "")))
+        for detail in errors
+    )
+
+
+def _is_profile_overflow_bad_request(error: Exception) -> bool:
+    """Whether AVG failed with a BigQuery numeric or floating-point overflow."""
+    errors = _bigquery_bad_request_errors(error)
+    return bool(errors) and all(
+        detail.get("reason") == "invalidQuery"
+        and _NUMERIC_AVG_OVERFLOW.search(str(detail.get("message", "")))
+        for detail in errors
+    )
+
+
+def _is_profile_local_bad_request(error: Exception) -> bool:
+    """Whether a BadRequest is safe to isolate to one column profile."""
+    return _is_unsupported_type_bad_request(error) or _is_profile_overflow_bad_request(error)
 
 
 def _escape(text: str, quote: str) -> str:
@@ -61,8 +149,7 @@ class BigQueryConnector(BaseConnector):
             from google.cloud import bigquery
         except ImportError:
             self._last_error = (
-                "google-cloud-bigquery not installed\n"
-                "  Hint: pip install scherlok[bigquery]"
+                "google-cloud-bigquery not installed\n  Hint: pip install scherlok[bigquery]"
             )
             return False
 
@@ -187,6 +274,18 @@ class BigQueryConnector(BaseConnector):
 
     def get_column_stats(self, table: str, column: str) -> dict:
         """Calculate statistics for a column."""
+        data_type = next(
+            (
+                str(item.get("type", ""))
+                for item in self.get_columns(table)
+                if item["name"] == column
+            ),
+            "",
+        )
+        return self._get_column_stats(table, column, data_type=data_type)
+
+    def _get_column_stats(self, table: str, column: str, data_type: str | None) -> dict:
+        """Calculate column stats, using schema type when called from a batch fallback."""
         fqn = self._quote_dataset_table(table)
         col = self._quote_identifier(column)
         stats: dict[str, Any] = {}
@@ -194,36 +293,203 @@ class BigQueryConnector(BaseConnector):
         # Null and distinct counts
         sql = (
             f"SELECT "
-            f"  COUNTIF({col} IS NULL) AS null_count, "
-            f"  COUNT(DISTINCT {col}) AS distinct_count "
+            f"  COUNTIF({col} IS NULL) AS {STAT_NULL_COUNT}, "
+            f"  COUNT(DISTINCT {col}) AS {STAT_DISTINCT_COUNT} "
             f"FROM {fqn}"
         )
-        rows = self._query(sql)
-        if rows:
-            stats["null_count"] = rows[0]["null_count"]
-            stats["distinct_count"] = rows[0]["distinct_count"]
-        else:
-            stats["null_count"] = 0
-            stats["distinct_count"] = 0
-
-        # Numeric stats
         try:
-            sql = (
-                f"SELECT "
-                f"  AVG(CAST({col} AS FLOAT64)) AS mean, "
-                f"  STDDEV(CAST({col} AS FLOAT64)) AS stddev "
-                f"FROM {fqn}"
+            rows = self._query(sql)
+        except Exception as error:
+            if not _is_unsupported_type_bad_request(error):
+                raise
+            # BigQuery cannot count distinct values for some types such as JSON.
+            # Keep the supported null count and report unknown cardinality.
+            null_sql = (
+                f"SELECT COUNTIF({col} IS NULL) AS {STAT_NULL_COUNT}, "
+                f"COUNT(*) AS row_count FROM {fqn}"
             )
+            null_rows = self._query(null_sql)
+            if null_rows:
+                stats[STAT_NULL_COUNT] = null_count = null_rows[0][STAT_NULL_COUNT]
+                row_count = null_rows[0]["row_count"]
+            else:
+                stats[STAT_NULL_COUNT] = null_count = row_count = 0
+            if null_count == row_count:
+                stats[STAT_DISTINCT_COUNT] = 0
+            else:
+                distinct_sql = f"SELECT COUNT(DISTINCT {col}) AS {STAT_DISTINCT_COUNT} FROM {fqn}"
+                try:
+                    distinct_rows = self._query(distinct_sql)
+                    distinct_count = distinct_rows[0][STAT_DISTINCT_COUNT] if distinct_rows else 0
+                    non_null_rows = row_count - null_count
+                    stats[STAT_DISTINCT_COUNT] = (
+                        distinct_count
+                        if distinct_count <= non_null_rows
+                        and (distinct_count > 0 or non_null_rows == 0)
+                        else None
+                    )
+                except Exception as error:
+                    if not _is_unsupported_type_bad_request(error):
+                        raise
+                    stats[STAT_DISTINCT_COUNT] = None
+        else:
+            if rows:
+                stats[STAT_NULL_COUNT] = rows[0][STAT_NULL_COUNT]
+                stats[STAT_DISTINCT_COUNT] = rows[0][STAT_DISTINCT_COUNT]
+            else:
+                stats[STAT_NULL_COUNT] = 0
+                stats[STAT_DISTINCT_COUNT] = 0
+
+        base_type = _normalized_data_type(data_type) if data_type is not None else None
+        if data_type is not None and base_type not in NUMERIC_DATA_TYPES | {"STRING"}:
+            stats[STAT_MEAN] = stats[STAT_STDDEV] = None
+            return stats
+
+        # A known STRING schema preserves numeric-text behavior with safe casts.
+        if base_type == "STRING":
+            moments = (
+                f"AVG(SAFE_CAST({col} AS FLOAT64)) AS {STAT_MEAN}, "
+                f"STDDEV(SAFE_CAST({col} AS FLOAT64)) AS {STAT_STDDEV}, "
+                f"COUNTIF({col} IS NOT NULL AND SAFE_CAST({col} AS FLOAT64) IS NULL) "
+                f"AS {STAT_INVALID_NUMERIC_COUNT}"
+            )
+        else:
+            moments = (
+                f"AVG(CAST({col} AS FLOAT64)) AS {STAT_MEAN}, "
+                f"STDDEV(CAST({col} AS FLOAT64)) AS {STAT_STDDEV}"
+            )
+        try:
+            sql = f"SELECT {moments} FROM {fqn}"
             rows = self._query(sql)
             if rows:
-                stats["mean"] = rows[0]["mean"]
-                stats["stddev"] = rows[0]["stddev"]
+                invalid_numeric_values = (
+                    rows[0].get(STAT_INVALID_NUMERIC_COUNT, 0) if base_type == "STRING" else 0
+                )
+                if invalid_numeric_values:
+                    stats[STAT_MEAN] = stats[STAT_STDDEV] = None
+                else:
+                    stats[STAT_MEAN] = rows[0][STAT_MEAN]
+                    stats[STAT_STDDEV] = rows[0][STAT_STDDEV]
             else:
-                stats["mean"] = stats["stddev"] = None
-        except Exception:
-            stats["mean"] = stats["stddev"] = None
+                stats[STAT_MEAN] = stats[STAT_STDDEV] = None
+        except Exception as error:
+            if not _is_profile_local_bad_request(error):
+                raise
+            stats[STAT_MEAN] = stats[STAT_STDDEV] = None
 
         return stats
+
+    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+        """Calculate statistics in one billed query per chunk of columns."""
+        result: dict[str, dict] = {}
+        fqn = self._quote_dataset_table(table)
+
+        for start in range(0, len(columns), TABLE_STATS_CHUNK_SIZE):
+            chunk = columns[start : start + TABLE_STATS_CHUNK_SIZE]
+            aggregates: list[str] = []
+            aliases: list[tuple[str, str, str | None, str | None, str | None, str | None]] = []
+            has_non_groupable_type = False
+
+            for index, column in enumerate(chunk):
+                name = column["name"]
+                quoted_column = self._quote_identifier(name)
+                null_alias = STAT_NULL_COUNT_ALIAS.format(index)
+                data_type = str(column.get("type", "")).strip().upper()
+                base_type = _normalized_data_type(data_type)
+                distinct_alias = (
+                    None
+                    if _has_non_groupable_distinct_type(data_type)
+                    else STAT_DISTINCT_COUNT_ALIAS.format(index)
+                )
+                aggregates.append(f"COUNTIF({quoted_column} IS NULL) AS {null_alias}")
+                if distinct_alias is None:
+                    has_non_groupable_type = True
+                else:
+                    aggregates.append(f"COUNT(DISTINCT {quoted_column}) AS {distinct_alias}")
+                mean_alias = stddev_alias = None
+                invalid_numeric_alias = None
+                if base_type in NUMERIC_DATA_TYPES:
+                    mean_alias = STAT_MEAN_ALIAS.format(index)
+                    stddev_alias = STAT_STDDEV_ALIAS.format(index)
+                    aggregates.extend(
+                        [
+                            f"AVG(CAST({quoted_column} AS FLOAT64)) AS {mean_alias}",
+                            f"STDDEV(CAST({quoted_column} AS FLOAT64)) AS {stddev_alias}",
+                        ]
+                    )
+                elif base_type == "STRING":
+                    # Preserve the old CAST query's all-or-nothing moments for strings.
+                    mean_alias = STAT_MEAN_ALIAS.format(index)
+                    stddev_alias = STAT_STDDEV_ALIAS.format(index)
+                    invalid_numeric_alias = STAT_INVALID_NUMERIC_COUNT_ALIAS.format(index)
+                    aggregates.extend(
+                        [
+                            f"AVG(SAFE_CAST({quoted_column} AS FLOAT64)) AS {mean_alias}",
+                            f"STDDEV(SAFE_CAST({quoted_column} AS FLOAT64)) AS {stddev_alias}",
+                            f"COUNTIF({quoted_column} IS NOT NULL AND "
+                            f"SAFE_CAST({quoted_column} AS FLOAT64) IS NULL) AS "
+                            f"{invalid_numeric_alias}",
+                        ]
+                    )
+                aliases.append(
+                    (
+                        name,
+                        null_alias,
+                        distinct_alias,
+                        mean_alias,
+                        stddev_alias,
+                        invalid_numeric_alias,
+                    )
+                )
+
+            row_count_alias = "row_count" if has_non_groupable_type else None
+            if row_count_alias:
+                aggregates.append(f"COUNT(*) AS {row_count_alias}")
+
+            try:
+                rows = self._query(f"SELECT {', '.join(aggregates)} FROM {fqn}")
+            except Exception as error:
+                if not _is_profile_local_bad_request(error):
+                    raise
+                # One failed aggregate must not discard counts or profiles for
+                # neighboring columns. The single-column path preserves counts
+                # when its numeric moments cannot be calculated.
+                for column in chunk:
+                    name = column["name"]
+                    result[name] = self._get_column_stats(table, name, str(column.get("type", "")))
+                continue
+            row = rows[0] if rows else {}
+            for (
+                name,
+                null_alias,
+                distinct_alias,
+                mean_alias,
+                stddev_alias,
+                invalid_numeric_alias,
+            ) in aliases:
+                has_invalid_numeric_values = (
+                    bool(row.get(invalid_numeric_alias)) if invalid_numeric_alias else False
+                )
+                if has_invalid_numeric_values:
+                    mean = stddev = None
+                else:
+                    mean = row.get(mean_alias) if mean_alias else None
+                    stddev = row.get(stddev_alias) if stddev_alias else None
+                null_count = int(row.get(null_alias) or 0)
+                if distinct_alias:
+                    distinct_count = int(row.get(distinct_alias) or 0)
+                elif row_count_alias and int(row.get(row_count_alias) or 0) == null_count:
+                    distinct_count = 0
+                else:
+                    distinct_count = None
+                result[name] = {
+                    STAT_NULL_COUNT: null_count,
+                    STAT_DISTINCT_COUNT: distinct_count,
+                    STAT_MEAN: float(mean) if mean is not None else None,
+                    STAT_STDDEV: float(stddev) if stddev is not None else None,
+                }
+
+        return result
 
     def get_last_modified(self, table: str) -> datetime | None:
         """Return last modification time from __TABLES__ metadata."""

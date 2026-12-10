@@ -256,6 +256,9 @@ class FakeConnector:
         self.calls["get_column_stats"] += 1
         return {"mean": None, "stddev": None, **self.stats[column]}
 
+    def get_table_stats(self, table, columns):
+        return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
+
     def get_last_modified(self, table):
         self.calls["get_last_modified"] += 1
         return datetime.now(timezone.utc)
