@@ -198,6 +198,7 @@ class DuckDBConnector(BaseConnector):
     ) -> dict[str, dict] | IncrementStats:
         """Calculate column statistics in one query per chunk of columns."""
         if freshness_column is not None or after is not None:
+            self._conn.execute(SET_UTC_SESSION_SQL)
             return BaseConnector.get_table_stats(
                 self,
                 table,

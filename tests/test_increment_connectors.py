@@ -254,7 +254,10 @@ def test_duckdb_increment_comparison_preserves_utc_for_freshness_types(
     assert isinstance(stats, IncrementStats)
     assert stats.row_count == 1
     assert stats.columns["amount"]["mean"] == 3.0
-    assert stats.watermark == later
+    expected_watermark = (
+        datetime(2026, 12, 11) if data_type in {"TIMESTAMPTZ", "DATE"} else later
+    )
+    assert stats.watermark == expected_watermark
     assert calls == [(expected_parameter,)]
 
 

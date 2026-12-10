@@ -186,7 +186,7 @@ class BaseConnector(ABC):
         quoted_freshness_column = self._quote_column(freshness_column)
         aggregates = [
             f"COUNT(*) AS {INCREMENT_ROW_COUNT}",
-            f"MAX({quoted_freshness_column}) AS {INCREMENT_WATERMARK}",
+            f"{self._latest_value(quoted_freshness_column)} AS {INCREMENT_WATERMARK}",
         ]
         aliases: list[tuple[str, str, str | None]] = []
         for index, column in enumerate(columns):
