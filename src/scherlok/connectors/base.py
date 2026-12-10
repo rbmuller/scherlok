@@ -17,6 +17,18 @@ KEY_STATS = (ROW_COUNT, NULL_KEYS, DISTINCT_KEYS, DUPLICATE_KEYS, DUPLICATE_ROWS
 TABLE_NAME_SEPARATOR = "."
 _DOUBLE_QUOTE = '"'
 
+# Keys and query aliases shared by the column-statistics connectors.
+STAT_NULL_COUNT = "null_count"
+STAT_DISTINCT_COUNT = "distinct_count"
+STAT_MEAN = "mean"
+STAT_STDDEV = "stddev"
+STAT_INVALID_NUMERIC_COUNT = "invalid_numeric_count"
+STAT_NULL_COUNT_ALIAS = "null_count_{}"
+STAT_DISTINCT_COUNT_ALIAS = "distinct_count_{}"
+STAT_MEAN_ALIAS = "mean_{}"
+STAT_STDDEV_ALIAS = "stddev_{}"
+STAT_INVALID_NUMERIC_COUNT_ALIAS = "invalid_numeric_count_{}"
+
 # Result aliases of the reconcile queries, lower case so every driver returns
 # them under the same name.
 _TABLE_ROWS = "table_rows"
@@ -120,10 +132,7 @@ class BaseConnector(ABC):
         implementation. Connectors may override this to run one query per
         chunk of columns.
         """
-        return {
-            column["name"]: self.get_column_stats(table, column["name"])
-            for column in columns
-        }
+        return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
 
     @abstractmethod
     def get_last_modified(self, table: str) -> datetime | None:
@@ -249,9 +258,7 @@ class BaseConnector(ABC):
         row = self._fetch_one(f"SELECT {sums} FROM {self._quote_table(table)}")
         return {column: row[_SUM_ALIAS.format(index)] for index, column in enumerate(columns)}
 
-    def count_unmatched_keys(
-        self, table: str, other_table: str, key_columns: Sequence[str]
-    ) -> int:
+    def count_unmatched_keys(self, table: str, other_table: str, key_columns: Sequence[str]) -> int:
         """Count the distinct keys of ``table`` that ``other_table`` doesn't have.
 
         An anti-join on every key column. Keys with a NULL part are left out,

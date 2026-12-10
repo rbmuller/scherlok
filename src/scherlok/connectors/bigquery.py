@@ -6,6 +6,16 @@ from datetime import datetime, timezone
 from typing import Any
 
 from scherlok.connectors.base import (
+    STAT_DISTINCT_COUNT,
+    STAT_DISTINCT_COUNT_ALIAS,
+    STAT_INVALID_NUMERIC_COUNT,
+    STAT_INVALID_NUMERIC_COUNT_ALIAS,
+    STAT_MEAN,
+    STAT_MEAN_ALIAS,
+    STAT_NULL_COUNT,
+    STAT_NULL_COUNT_ALIAS,
+    STAT_STDDEV,
+    STAT_STDDEV_ALIAS,
     TABLE_NAME_SEPARATOR,
     TABLE_STATS_CHUNK_SIZE,
     BaseConnector,
@@ -264,6 +274,18 @@ class BigQueryConnector(BaseConnector):
 
     def get_column_stats(self, table: str, column: str) -> dict:
         """Calculate statistics for a column."""
+        data_type = next(
+            (
+                str(item.get("type", ""))
+                for item in self.get_columns(table)
+                if item["name"] == column
+            ),
+            "",
+        )
+        return self._get_column_stats(table, column, data_type=data_type)
+
+    def _get_column_stats(self, table: str, column: str, data_type: str | None) -> dict:
+        """Calculate column stats, using schema type when called from a batch fallback."""
         fqn = self._quote_dataset_table(table)
         col = self._quote_identifier(column)
         stats: dict[str, Any] = {}
@@ -271,8 +293,8 @@ class BigQueryConnector(BaseConnector):
         # Null and distinct counts
         sql = (
             f"SELECT "
-            f"  COUNTIF({col} IS NULL) AS null_count, "
-            f"  COUNT(DISTINCT {col}) AS distinct_count "
+            f"  COUNTIF({col} IS NULL) AS {STAT_NULL_COUNT}, "
+            f"  COUNT(DISTINCT {col}) AS {STAT_DISTINCT_COUNT} "
             f"FROM {fqn}"
         )
         try:
@@ -283,23 +305,24 @@ class BigQueryConnector(BaseConnector):
             # BigQuery cannot count distinct values for some types such as JSON.
             # Keep the supported null count and report unknown cardinality.
             null_sql = (
-                f"SELECT COUNTIF({col} IS NULL) AS null_count, COUNT(*) AS row_count FROM {fqn}"
+                f"SELECT COUNTIF({col} IS NULL) AS {STAT_NULL_COUNT}, "
+                f"COUNT(*) AS row_count FROM {fqn}"
             )
             null_rows = self._query(null_sql)
             if null_rows:
-                stats["null_count"] = null_count = null_rows[0]["null_count"]
+                stats[STAT_NULL_COUNT] = null_count = null_rows[0][STAT_NULL_COUNT]
                 row_count = null_rows[0]["row_count"]
             else:
-                stats["null_count"] = null_count = row_count = 0
+                stats[STAT_NULL_COUNT] = null_count = row_count = 0
             if null_count == row_count:
-                stats["distinct_count"] = 0
+                stats[STAT_DISTINCT_COUNT] = 0
             else:
-                distinct_sql = f"SELECT COUNT(DISTINCT {col}) AS distinct_count FROM {fqn}"
+                distinct_sql = f"SELECT COUNT(DISTINCT {col}) AS {STAT_DISTINCT_COUNT} FROM {fqn}"
                 try:
                     distinct_rows = self._query(distinct_sql)
-                    distinct_count = distinct_rows[0]["distinct_count"] if distinct_rows else 0
+                    distinct_count = distinct_rows[0][STAT_DISTINCT_COUNT] if distinct_rows else 0
                     non_null_rows = row_count - null_count
-                    stats["distinct_count"] = (
+                    stats[STAT_DISTINCT_COUNT] = (
                         distinct_count
                         if distinct_count <= non_null_rows
                         and (distinct_count > 0 or non_null_rows == 0)
@@ -308,33 +331,51 @@ class BigQueryConnector(BaseConnector):
                 except Exception as error:
                     if not _is_unsupported_type_bad_request(error):
                         raise
-                    stats["distinct_count"] = None
+                    stats[STAT_DISTINCT_COUNT] = None
         else:
             if rows:
-                stats["null_count"] = rows[0]["null_count"]
-                stats["distinct_count"] = rows[0]["distinct_count"]
+                stats[STAT_NULL_COUNT] = rows[0][STAT_NULL_COUNT]
+                stats[STAT_DISTINCT_COUNT] = rows[0][STAT_DISTINCT_COUNT]
             else:
-                stats["null_count"] = 0
-                stats["distinct_count"] = 0
+                stats[STAT_NULL_COUNT] = 0
+                stats[STAT_DISTINCT_COUNT] = 0
 
-        # Numeric stats
-        try:
-            sql = (
-                f"SELECT "
-                f"  AVG(CAST({col} AS FLOAT64)) AS mean, "
-                f"  STDDEV(CAST({col} AS FLOAT64)) AS stddev "
-                f"FROM {fqn}"
+        base_type = _normalized_data_type(data_type) if data_type is not None else None
+        if data_type is not None and base_type not in NUMERIC_DATA_TYPES | {"STRING"}:
+            stats[STAT_MEAN] = stats[STAT_STDDEV] = None
+            return stats
+
+        # A known STRING schema preserves numeric-text behavior with safe casts.
+        if base_type == "STRING":
+            moments = (
+                f"AVG(SAFE_CAST({col} AS FLOAT64)) AS {STAT_MEAN}, "
+                f"STDDEV(SAFE_CAST({col} AS FLOAT64)) AS {STAT_STDDEV}, "
+                f"COUNTIF({col} IS NOT NULL AND SAFE_CAST({col} AS FLOAT64) IS NULL) "
+                f"AS {STAT_INVALID_NUMERIC_COUNT}"
             )
+        else:
+            moments = (
+                f"AVG(CAST({col} AS FLOAT64)) AS {STAT_MEAN}, "
+                f"STDDEV(CAST({col} AS FLOAT64)) AS {STAT_STDDEV}"
+            )
+        try:
+            sql = f"SELECT {moments} FROM {fqn}"
             rows = self._query(sql)
             if rows:
-                stats["mean"] = rows[0]["mean"]
-                stats["stddev"] = rows[0]["stddev"]
+                invalid_numeric_values = (
+                    rows[0].get(STAT_INVALID_NUMERIC_COUNT, 0) if base_type == "STRING" else 0
+                )
+                if invalid_numeric_values:
+                    stats[STAT_MEAN] = stats[STAT_STDDEV] = None
+                else:
+                    stats[STAT_MEAN] = rows[0][STAT_MEAN]
+                    stats[STAT_STDDEV] = rows[0][STAT_STDDEV]
             else:
-                stats["mean"] = stats["stddev"] = None
+                stats[STAT_MEAN] = stats[STAT_STDDEV] = None
         except Exception as error:
             if not _is_profile_local_bad_request(error):
                 raise
-            stats["mean"] = stats["stddev"] = None
+            stats[STAT_MEAN] = stats[STAT_STDDEV] = None
 
         return stats
 
@@ -352,13 +393,13 @@ class BigQueryConnector(BaseConnector):
             for index, column in enumerate(chunk):
                 name = column["name"]
                 quoted_column = self._quote_identifier(name)
-                null_alias = f"null_count_{index}"
+                null_alias = STAT_NULL_COUNT_ALIAS.format(index)
                 data_type = str(column.get("type", "")).strip().upper()
                 base_type = _normalized_data_type(data_type)
                 distinct_alias = (
                     None
                     if _has_non_groupable_distinct_type(data_type)
-                    else f"distinct_count_{index}"
+                    else STAT_DISTINCT_COUNT_ALIAS.format(index)
                 )
                 aggregates.append(f"COUNTIF({quoted_column} IS NULL) AS {null_alias}")
                 if distinct_alias is None:
@@ -368,8 +409,8 @@ class BigQueryConnector(BaseConnector):
                 mean_alias = stddev_alias = None
                 invalid_numeric_alias = None
                 if base_type in NUMERIC_DATA_TYPES:
-                    mean_alias = f"mean_{index}"
-                    stddev_alias = f"stddev_{index}"
+                    mean_alias = STAT_MEAN_ALIAS.format(index)
+                    stddev_alias = STAT_STDDEV_ALIAS.format(index)
                     aggregates.extend(
                         [
                             f"AVG(CAST({quoted_column} AS FLOAT64)) AS {mean_alias}",
@@ -378,9 +419,9 @@ class BigQueryConnector(BaseConnector):
                     )
                 elif base_type == "STRING":
                     # Preserve the old CAST query's all-or-nothing moments for strings.
-                    mean_alias = f"mean_{index}"
-                    stddev_alias = f"stddev_{index}"
-                    invalid_numeric_alias = f"invalid_numeric_count_{index}"
+                    mean_alias = STAT_MEAN_ALIAS.format(index)
+                    stddev_alias = STAT_STDDEV_ALIAS.format(index)
+                    invalid_numeric_alias = STAT_INVALID_NUMERIC_COUNT_ALIAS.format(index)
                     aggregates.extend(
                         [
                             f"AVG(SAFE_CAST({quoted_column} AS FLOAT64)) AS {mean_alias}",
@@ -413,8 +454,9 @@ class BigQueryConnector(BaseConnector):
                 # One failed aggregate must not discard counts or profiles for
                 # neighboring columns. The single-column path preserves counts
                 # when its numeric moments cannot be calculated.
-                for name, *_ in aliases:
-                    result[name] = self.get_column_stats(table, name)
+                for column in chunk:
+                    name = column["name"]
+                    result[name] = self._get_column_stats(table, name, str(column.get("type", "")))
                 continue
             row = rows[0] if rows else {}
             for (
@@ -441,10 +483,10 @@ class BigQueryConnector(BaseConnector):
                 else:
                     distinct_count = None
                 result[name] = {
-                    "null_count": null_count,
-                    "distinct_count": distinct_count,
-                    "mean": float(mean) if mean is not None else None,
-                    "stddev": float(stddev) if stddev is not None else None,
+                    STAT_NULL_COUNT: null_count,
+                    STAT_DISTINCT_COUNT: distinct_count,
+                    STAT_MEAN: float(mean) if mean is not None else None,
+                    STAT_STDDEV: float(stddev) if stddev is not None else None,
                 }
 
         return result

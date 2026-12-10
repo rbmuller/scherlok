@@ -13,6 +13,14 @@ except ImportError as exc:
     ) from exc
 
 from scherlok.connectors.base import (
+    STAT_DISTINCT_COUNT,
+    STAT_DISTINCT_COUNT_ALIAS,
+    STAT_MEAN,
+    STAT_MEAN_ALIAS,
+    STAT_NULL_COUNT,
+    STAT_NULL_COUNT_ALIAS,
+    STAT_STDDEV,
+    STAT_STDDEV_ALIAS,
     TABLE_STATS_CHUNK_SIZE,
     BaseConnector,
     RelationNamespace,
@@ -149,25 +157,25 @@ class DuckDBConnector(BaseConnector):
 
         row = self._conn.execute(
             f"SELECT "
-            f"  COUNT(*) - COUNT({quoted_column}) AS null_count, "
-            f"  COUNT(DISTINCT {quoted_column}) AS distinct_count "
+            f"  COUNT(*) - COUNT({quoted_column}) AS {STAT_NULL_COUNT}, "
+            f"  COUNT(DISTINCT {quoted_column}) AS {STAT_DISTINCT_COUNT} "
             f"FROM {quoted_table}"
         ).fetchone()
-        stats["null_count"] = int(row[0] or 0)
-        stats["distinct_count"] = int(row[1] or 0)
+        stats[STAT_NULL_COUNT] = int(row[0] or 0)
+        stats[STAT_DISTINCT_COUNT] = int(row[1] or 0)
 
         try:
             num_row = self._conn.execute(
                 f"SELECT "
-                f"  AVG({quoted_column}) AS mean, "
-                f"  STDDEV_SAMP({quoted_column}) AS stddev "
+                f"  AVG({quoted_column}) AS {STAT_MEAN}, "
+                f"  STDDEV_SAMP({quoted_column}) AS {STAT_STDDEV} "
                 f"FROM {quoted_table}"
             ).fetchone()
-            stats["mean"] = float(num_row[0]) if num_row[0] is not None else None
-            stats["stddev"] = float(num_row[1]) if num_row[1] is not None else None
+            stats[STAT_MEAN] = float(num_row[0]) if num_row[0] is not None else None
+            stats[STAT_STDDEV] = float(num_row[1]) if num_row[1] is not None else None
         except duckdb.Error:
-            stats["mean"] = None
-            stats["stddev"] = None
+            stats[STAT_MEAN] = None
+            stats[STAT_STDDEV] = None
 
         return stats
 
@@ -184,8 +192,8 @@ class DuckDBConnector(BaseConnector):
             for index, column in enumerate(chunk):
                 name = column["name"]
                 quoted_column = self._quote_identifier(name)
-                null_alias = f"null_count_{index}"
-                distinct_alias = f"distinct_count_{index}"
+                null_alias = STAT_NULL_COUNT_ALIAS.format(index)
+                distinct_alias = STAT_DISTINCT_COUNT_ALIAS.format(index)
                 aggregates.extend(
                     [
                         f"COUNT(*) - COUNT({quoted_column}) AS {null_alias}",
@@ -196,8 +204,8 @@ class DuckDBConnector(BaseConnector):
                 data_type = str(column.get("type", "")).strip().upper()
                 base_type = data_type.split("(", 1)[0].strip()
                 if "[" not in data_type and base_type in NUMERIC_DATA_TYPES:
-                    mean_alias = f"mean_{index}"
-                    stddev_alias = f"stddev_{index}"
+                    mean_alias = STAT_MEAN_ALIAS.format(index)
+                    stddev_alias = STAT_STDDEV_ALIAS.format(index)
                     aggregates.extend(
                         [
                             f"AVG({quoted_column}) AS {mean_alias}",
@@ -217,14 +225,14 @@ class DuckDBConnector(BaseConnector):
                 continue
             for name, null_alias, distinct_alias, mean_alias, stddev_alias in aliases:
                 result[name] = {
-                    "null_count": int(row[null_alias] or 0),
-                    "distinct_count": int(row[distinct_alias] or 0),
-                    "mean": (
+                    STAT_NULL_COUNT: int(row[null_alias] or 0),
+                    STAT_DISTINCT_COUNT: int(row[distinct_alias] or 0),
+                    STAT_MEAN: (
                         float(row[mean_alias])
                         if mean_alias and row[mean_alias] is not None
                         else None
                     ),
-                    "stddev": (
+                    STAT_STDDEV: (
                         float(row[stddev_alias])
                         if stddev_alias and row[stddev_alias] is not None
                         else None
