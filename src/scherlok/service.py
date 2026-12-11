@@ -56,6 +56,7 @@ SCHEMA_PROFILE = "schema"
 FRESHNESS_PROFILE = "freshness"
 INCREMENT_PROFILE = "increment"
 INCREMENT_WATERMARK_PROFILE_PREFIX = "increment_watermark:"
+INCREMENT_PENDING_PROFILE_PREFIX = "increment_pending:"
 
 # Checks `inspect_table` can leave out (#110).
 CHECK_VOLUME = "volume"
@@ -119,6 +120,17 @@ class TableReading:
     distributions: dict[str, dict] = field(default_factory=dict)
     increment: dict | None = None
     increment_watermarks: dict[str, dict] = field(default_factory=dict)
+    increment_pending: dict[str, list[dict]] = field(default_factory=dict)
+
+    def increment_pending_profiles(self) -> list[tuple[str, dict]]:
+        """Return unresolved critical increment findings, including empty clear markers."""
+        return [
+            (
+                f"{INCREMENT_PENDING_PROFILE_PREFIX}{column}",
+                {"column": column, "anomalies": anomalies},
+            )
+            for column, anomalies in self.increment_pending.items()
+        ]
 
     def increment_watermark_profiles(self) -> list[tuple[str, dict]]:
         """Return only the per-column cursors used to keep append batches separate."""
@@ -140,6 +152,7 @@ class TableReading:
         ]
         if self.increment is not None:
             profiles.append((INCREMENT_PROFILE, self.increment))
+        profiles.extend(self.increment_pending_profiles())
         profiles.extend(self.increment_watermark_profiles())
         return profiles
 
@@ -173,7 +186,9 @@ def profile_and_detect(
     and the anomaly is reported again until the data recovers or the table is
     re-profiled (#116). Increment watermarks still advance: they are scan
     cursors, not behavioral baselines, and keeping them current preserves the
-    boundary between consecutive loads. WARNING and INFO findings are learned.
+    boundary between consecutive loads. Critical increment findings are kept
+    separately and repeated until a later load recovers. WARNING and INFO findings
+    are learned.
 
     With ``persist=False`` nothing is saved: the current state is compared with
     the baseline and discarded. A gate needs this, because a saved failing run
@@ -182,9 +197,11 @@ def profile_and_detect(
     anomalies, reading = inspect_table(connector, store, table)
     if persist:
         if blocks_baseline(anomalies):
-            watermark_profiles = reading.increment_watermark_profiles()
-            if watermark_profiles:
-                store.save_profiles(table, watermark_profiles)
+            state_profiles = (
+                reading.increment_pending_profiles() + reading.increment_watermark_profiles()
+            )
+            if state_profiles:
+                store.save_profiles(table, state_profiles)
         else:
             save_reading(store, table, reading)
     return anomalies, reading.volume
@@ -246,10 +263,19 @@ def inspect_table(
 
     current_increment: dict | None = None
     increment_watermarks: dict[str, dict] = {}
+    increment_pending: dict[str, list[dict]] = {}
     increment_column = freshness_column((current_sch or {}).get("columns", []))
     if increment_column is not None and CHECK_FRESHNESS not in skip:
         watermark_type = _increment_watermark_profile_type(increment_column)
         stored_watermark_profile = store.get_latest_profile(table, watermark_type)
+        stored_pending_profile = store.get_latest_profile(
+            table,
+            _increment_pending_profile_type(increment_column),
+        )
+        stored_pending_anomalies = _stored_increment_pending(
+            stored_pending_profile,
+            increment_column,
+        )
         previous_watermark = _stored_increment_watermark(
             stored_watermark_profile,
             increment_column,
@@ -285,6 +311,7 @@ def inspect_table(
                     next_watermark,
                 )
                 stored_increment = store.get_latest_profile(table, INCREMENT_PROFILE)
+                current_increment_anomalies: list[dict] = []
                 if stored_increment is not None:
                     increment_history = store.get_profile_history(
                         table,
@@ -298,14 +325,20 @@ def inspect_table(
                         increment_column,
                     )
                     if matching_history is not None:
-                        anomalies.extend(
-                            _increment_anomalies(
-                                table,
-                                current_increment,
-                                stored_increment,
-                                matching_history,
-                            )
+                        current_increment_anomalies = _increment_anomalies(
+                            table,
+                            current_increment,
+                            stored_increment,
+                            matching_history,
                         )
+                        anomalies.extend(current_increment_anomalies)
+                if blocks_baseline(current_increment_anomalies):
+                    increment_pending[increment_column] = current_increment_anomalies
+                elif stored_pending_anomalies:
+                    increment_pending[increment_column] = []
+            elif stored_pending_anomalies:
+                anomalies.extend(stored_pending_anomalies)
+                increment_pending[increment_column] = stored_pending_anomalies
 
     columns = (current_sch or {}).get("columns", [])
     current_dists = profile_distributions(
@@ -359,11 +392,26 @@ def inspect_table(
         distributions=current_dists,
         increment=current_increment,
         increment_watermarks=increment_watermarks,
+        increment_pending=increment_pending,
     )
 
 
 def _increment_watermark_profile_type(column: str) -> str:
     return f"{INCREMENT_WATERMARK_PROFILE_PREFIX}{column}"
+
+
+def _increment_pending_profile_type(column: str) -> str:
+    return f"{INCREMENT_PENDING_PROFILE_PREFIX}{column}"
+
+
+def _stored_increment_pending(profile: dict | None, column: str) -> list[dict]:
+    """Return saved unresolved increment findings for the matching load-time column."""
+    if profile is None or profile.get("column") != column:
+        return []
+    anomalies = profile.get("anomalies")
+    if not isinstance(anomalies, list) or not all(isinstance(item, dict) for item in anomalies):
+        return []
+    return anomalies
 
 
 def _stored_increment_watermark(

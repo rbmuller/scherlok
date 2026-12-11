@@ -131,6 +131,59 @@ def test_repeated_critical_increment_batches_are_counted_separately(tmp_path):
 
 
 @requires_duckdb
+def test_critical_increment_repeats_until_a_later_batch_recovers(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+    next_id = 100_000
+    for index, row_count in enumerate([990, 1010, 1000, 1020, 980], start=1):
+        _append(connector, next_id, row_count, latest + timedelta(seconds=index), 0)
+        next_id += row_count
+        profile_and_detect(connector, store, "orders")
+
+    _append(connector, next_id, 500, latest + timedelta(seconds=6), 0)
+    next_id += 500
+    first_anomalies, _ = profile_and_detect(connector, store, "orders")
+    retry_anomalies, _ = profile_and_detect(connector, store, "orders")
+
+    assert len(_increment_history(store)) == 5
+    for anomalies in (first_anomalies, retry_anomalies):
+        assert any(
+            anomaly["type"] == VOLUME_DROP
+            and anomaly["severity"] == Severity.CRITICAL
+            and anomaly["current"] == 500
+            for anomaly in anomalies
+        )
+
+    _append(connector, next_id, 500, latest + timedelta(seconds=7), 0)
+    next_id += 500
+    second_batch_anomalies, _ = profile_and_detect(connector, store, "orders")
+    unchanged_retry_anomalies, _ = profile_and_detect(connector, store, "orders")
+    assert any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in second_batch_anomalies
+    )
+    assert any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in unchanged_retry_anomalies
+    )
+
+    _append(connector, next_id, 1000, latest + timedelta(seconds=8), 0)
+    recovered_anomalies, _ = profile_and_detect(connector, store, "orders")
+    unchanged_after_recovery, _ = profile_and_detect(connector, store, "orders")
+
+    assert not any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in recovered_anomalies + unchanged_after_recovery
+    )
+    assert len(_increment_history(store)) == 6
+
+
+@requires_duckdb
 def test_increment_null_rate_detects_new_nulls_hidden_by_cumulative_profile(tmp_path):
     connector, store, latest = _setup(tmp_path)
 
