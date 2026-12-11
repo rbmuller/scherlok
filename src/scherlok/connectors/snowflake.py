@@ -126,7 +126,7 @@ class SnowflakeConnector(BaseConnector):
         first_line = msg.splitlines()[0] if msg else "unknown error"
         return first_line
 
-    def _query(self, sql: str, params: Sequence[str] | None = None) -> list[dict]:
+    def _query(self, sql: str, params: Sequence[Any] | None = None) -> list[dict]:
         """Execute a query and return results as list of dicts.
 
         ``params`` are bound to the ``%s`` placeholders of ``sql`` by the
@@ -179,9 +179,13 @@ class SnowflakeConnector(BaseConnector):
             part.upper() for part in (self._database, self._schema, table)
         )
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by lower-case column alias."""
-        return self._query(sql)[0]
+        if parameters is None:
+            return self._query(sql)[0]
+        return self._query(sql, parameters)[0]
 
     def namespace(self) -> RelationNamespace:
         """The database and schema of the connection string."""

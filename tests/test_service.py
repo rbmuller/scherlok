@@ -87,11 +87,15 @@ def test_profile_and_detect_reads_and_reuses_distribution_history():
     assert store.method_calls[0] == call.get_profile_history(
         "users", "volume", days=None, limit=30
     )
-    assert next(
-        index for index, item in enumerate(store.method_calls) if item[0] == "save_profile"
-    ) > 0
-    assert store.save_profile.call_args_list[0][0][:2] == ("users", "distribution:id")
-    assert store.save_profile.call_args_list[1][0][:2] == ("users", "volume")
+    save_index = next(
+        index for index, item in enumerate(store.method_calls) if item[0] == "save_profiles"
+    )
+    assert save_index > 0
+    assert store.save_profiles.call_args.args[0] == "users"
+    assert [profile_type for profile_type, _ in store.save_profiles.call_args.args[1]][:2] == [
+        "distribution:id",
+        "volume",
+    ]
 
 
 def _store_with_distribution_baseline():
@@ -113,7 +117,7 @@ def test_persist_false_detects_but_saves_nothing():
 
     assert anomalies == [drop]
     assert volume["row_count"] == 100
-    store.save_profile.assert_not_called()
+    store.save_profiles.assert_not_called()
     store.save_anomalies.assert_not_called()
 
 
@@ -122,7 +126,7 @@ def test_persist_defaults_to_saving_every_profile():
 
     profile_and_detect(FakeConnector(), store, "users")
 
-    saved = [c.args[1] for c in store.save_profile.call_args_list]
+    saved = [profile_type for profile_type, _ in store.save_profiles.call_args.args[1]]
     assert saved == ["distribution:id", "volume", "schema", "freshness"]
 
 
