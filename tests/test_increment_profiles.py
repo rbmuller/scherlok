@@ -101,6 +101,36 @@ def test_increment_volume_detects_small_batch_after_regular_loads(tmp_path):
 
 
 @requires_duckdb
+def test_repeated_critical_increment_batches_are_counted_separately(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+    next_id = 100_000
+    for index, row_count in enumerate([990, 1010, 1000, 1020, 980], start=1):
+        _append(connector, next_id, row_count, latest + timedelta(seconds=index), 0)
+        next_id += row_count
+        profile_and_detect(connector, store, "orders")
+
+    _append(connector, next_id, 500, latest + timedelta(seconds=6), 0)
+    first_anomalies, _ = profile_and_detect(connector, store, "orders")
+    assert any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in first_anomalies
+    )
+    assert len(_increment_history(store)) == 5
+
+    _append(connector, next_id + 500, 500, latest + timedelta(seconds=7), 0)
+    second_anomalies, _ = profile_and_detect(connector, store, "orders")
+
+    assert any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in second_anomalies
+    )
+
+
+@requires_duckdb
 def test_increment_null_rate_detects_new_nulls_hidden_by_cumulative_profile(tmp_path):
     connector, store, latest = _setup(tmp_path)
 

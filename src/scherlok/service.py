@@ -120,6 +120,13 @@ class TableReading:
     increment: dict | None = None
     increment_watermarks: dict[str, dict] = field(default_factory=dict)
 
+    def increment_watermark_profiles(self) -> list[tuple[str, dict]]:
+        """Return only the per-column cursors used to keep append batches separate."""
+        return [
+            (f"{INCREMENT_WATERMARK_PROFILE_PREFIX}{column}", profile)
+            for column, profile in self.increment_watermarks.items()
+        ]
+
     def profiles(self) -> list[tuple[str, dict]]:
         """``(profile_type, data)`` pairs, in the order a run saves them."""
         profiles = [
@@ -133,10 +140,7 @@ class TableReading:
         ]
         if self.increment is not None:
             profiles.append((INCREMENT_PROFILE, self.increment))
-        profiles.extend(
-            (f"{INCREMENT_WATERMARK_PROFILE_PREFIX}{column}", profile)
-            for column, profile in self.increment_watermarks.items()
-        )
+        profiles.extend(self.increment_watermark_profiles())
         return profiles
 
 
@@ -164,19 +168,25 @@ def profile_and_detect(
     dbt-style ✓/✗ line) without digging through the saved profile.
 
     The profiles saved on this run become the baseline for the next one,
-    unless the run finds a CRITICAL anomaly on the table: then none of the
-    table's profiles are saved, so the broken state never becomes the
-    reference and the anomaly is reported again on every run until the data
-    recovers or the table is re-profiled (#116). WARNING and INFO findings
-    are learned.
+    unless the run finds a CRITICAL anomaly on the table: then behavioral
+    profiles are withheld, so the broken state never becomes the reference
+    and the anomaly is reported again until the data recovers or the table is
+    re-profiled (#116). Increment watermarks still advance: they are scan
+    cursors, not behavioral baselines, and keeping them current preserves the
+    boundary between consecutive loads. WARNING and INFO findings are learned.
 
     With ``persist=False`` nothing is saved: the current state is compared with
     the baseline and discarded. A gate needs this, because a saved failing run
     becomes the next baseline and a simple retry would then pass.
     """
     anomalies, reading = inspect_table(connector, store, table)
-    if persist and not blocks_baseline(anomalies):
-        save_reading(store, table, reading)
+    if persist:
+        if blocks_baseline(anomalies):
+            watermark_profiles = reading.increment_watermark_profiles()
+            if watermark_profiles:
+                store.save_profiles(table, watermark_profiles)
+        else:
+            save_reading(store, table, reading)
     return anomalies, reading.volume
 
 
