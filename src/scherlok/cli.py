@@ -335,6 +335,9 @@ def connect(
 
 @app.command()
 def config(
+    theme: str | None = typer.Option(
+        None, "--theme", help="Default dashboard theme: auto (follows OS), dark, or light."
+    ),
     store: str = typer.Option(
         None, "--store", help="Remote store URL (s3://, gs://, az://)"
     ),
@@ -370,13 +373,14 @@ def config(
         )
         raise typer.Exit(code=1)
     cfg = ScherlokConfig.load()
+    changing_settings = store is not None or baseline_locked is not None or theme is not None
     if output_lower == OUTPUT_JSON:
-        if store is not None or baseline_locked is not None:
+        if changing_settings:
             out_error("[red]--output json only shows the settings; it can't change them.[/red]")
             raise typer.Exit(code=1)
         print(json.dumps(_config_summary(cfg)))
         return
-    if store is None and baseline_locked is None:
+    if not changing_settings:
         current = cfg.settings.get("store") or "local (~/.scherlok/)"
         console.print(f"Current store: [cyan]{current}[/cyan]")
         locked = "yes" if cfg.baseline_locked() else "no"
@@ -384,13 +388,23 @@ def config(
         saved = cfg.saved_tables()
         monitored = ", ".join(rich_escape(t) for t in saved) if saved else "every table"
         console.print(f"Tables: [cyan]{monitored}[/cyan]")
+        console.print(f"Dashboard theme: [cyan]{cfg.settings['theme']}[/cyan]")
         return
 
+    if theme is not None:
+        from scherlok.dashboard.render import VALID_THEMES
+
+        if theme not in VALID_THEMES:
+            out_error(f"[red]--theme must be one of {sorted(VALID_THEMES)}[/red]")
+            raise typer.Exit(code=1)
+        cfg.settings["theme"] = theme
     if store is not None:
         cfg.settings["store"] = store
     if baseline_locked is not None:
         cfg.settings[BASELINE_LOCKED_SETTING] = baseline_locked
     cfg.save()
+    if theme is not None:
+        console.print(f"[green]Dashboard theme set to:[/green] {theme}")
     if store is not None:
         console.print(f"[green]Store set to:[/green] {store}")
     if baseline_locked:
@@ -415,6 +429,7 @@ def _config_summary(cfg: ScherlokConfig) -> dict:
         "store": redact_connection(store) if store else None,
         BASELINE_LOCKED_SETTING: cfg.baseline_locked(),
         TABLES_SETTING: cfg.saved_tables(),
+        "theme": cfg.settings["theme"],
     }
 
 
@@ -2112,9 +2127,9 @@ def dashboard(
         14, "--days", "-d",
         help="Anomaly history window (in days).",
     ),
-    theme: str = typer.Option(
-        "auto", "--theme",
-        help="Theme: auto (follows OS), dark, or light.",
+    theme: str | None = typer.Option(
+        None, "--theme",
+        help="Override the saved theme: auto (follows OS), dark, or light.",
     ),
     project_name: str = typer.Option(
         None, "--project-name",
@@ -2143,7 +2158,7 @@ def dashboard(
             html = render_dashboard(
                 store,
                 days=days,
-                theme=theme,
+                theme=theme if theme is not None else cfg.settings["theme"],
                 project_name=display_name,
                 connection_string=conn_str,
                 tables=cfg.saved_tables(),

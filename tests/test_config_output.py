@@ -36,7 +36,31 @@ def test_nothing_configured():
         "store": None,
         "baseline_locked": False,
         "tables": None,
+        "theme": "auto",
     }
+
+
+@pytest.mark.parametrize("theme", ["auto", "dark", "light"])
+def test_theme_round_trip(theme):
+    result = runner.invoke(app, ["config", "--theme", theme])
+    assert result.exit_code == 0, result.output
+    assert json.loads(config.CONFIG_FILE.read_text())["settings"]["theme"] == theme
+    assert _config_json()["theme"] == theme
+    summary = runner.invoke(app, ["config"])
+    assert summary.exit_code == 0, summary.output
+    assert f"Dashboard theme: {theme}" in summary.output
+
+
+@pytest.mark.parametrize("args", [["--theme", "pink"], ["--theme", "auto", "--output", "json"]])
+def test_rejected_theme_change_preserves_settings(args):
+    result = runner.invoke(app, ["config", "--theme", "dark", "--baseline-locked"])
+    assert result.exit_code == 0, result.output
+    saved = config.CONFIG_FILE.read_bytes()
+    assert runner.invoke(app, ["config", *args]).exit_code == 1
+    assert config.CONFIG_FILE.read_bytes() == saved
+    summary = _config_json()
+    assert summary["theme"] == "dark"
+    assert summary["baseline_locked"] is True
 
 
 def test_a_saved_connection():
