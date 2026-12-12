@@ -44,6 +44,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "freshness_tolerance_hours": 24,
     "slack_webhook_url": None,
     "store": None,
+    "theme": "auto",
     BASELINE_LOCKED_SETTING: False,
     TABLES_SETTING: None,
 }
