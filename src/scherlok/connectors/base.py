@@ -189,20 +189,22 @@ class BaseConnector(ABC):
     ) -> IncrementStats:
         """Profile new rows in one query without returning values from rows."""
         quoted_freshness_column = self._quote_column(freshness_column)
-        freshness_type = next(
-            (column.get("type") for column in columns if column["name"] == freshness_column),
-            None,
+        freshness_column_info = next(
+            (column for column in columns if column["name"] == freshness_column),
+            {},
         )
-        quoted_freshness_column = quoted_freshness_column.replace("%", "%%")
+        freshness_type = freshness_column_info.get("type")
+        increment_type = _increment_column_type(freshness_column_info)
+        quoted_freshness_column = self._escape_identifier_percent(quoted_freshness_column)
         aggregates = [
             f"COUNT(*) AS {INCREMENT_ROW_COUNT}",
-            f"{self._latest_watermark_value(quoted_freshness_column, freshness_type)} "
+            f"{self._latest_watermark_value(quoted_freshness_column, increment_type)} "
             f"AS {INCREMENT_WATERMARK}",
         ]
         aliases: list[tuple[str, str, str | None]] = []
         for index, column in enumerate(columns):
             name = column["name"]
-            quoted_column = self._quote_column(name).replace("%", "%%")
+            quoted_column = self._escape_identifier_percent(self._quote_column(name))
             null_alias = INCREMENT_NULL_COUNT_ALIAS.format(index)
             aggregates.append(f"COUNT(*) - COUNT({quoted_column}) AS {null_alias}")
             mean_alias = None
@@ -211,8 +213,8 @@ class BaseConnector(ABC):
                 aggregates.append(f"AVG({quoted_column}) AS {mean_alias}")
             aliases.append((name, null_alias, mean_alias))
 
-        placeholder = self._watermark_placeholder(freshness_type)
-        quoted_table = self._quote_listed_table(table).replace("%", "%%")
+        placeholder = self._watermark_placeholder(increment_type)
+        quoted_table = self._escape_identifier_percent(self._quote_listed_table(table))
         sql = (
             f"SELECT {', '.join(aggregates)} FROM {quoted_table} "
             f"WHERE {quoted_freshness_column} > {placeholder}"
@@ -274,6 +276,12 @@ class BaseConnector(ABC):
     def _parameter_placeholder(self) -> str:
         """Placeholder for one bound freshness value in this connector's SQL."""
         return "%s"
+
+    def _escape_identifier_percent(self, identifier: str) -> str:
+        """Escape percent signs only for drivers that parse percent placeholders."""
+        if self._parameter_placeholder() == "%s":
+            return identifier.replace("%", "%%")
+        return identifier
 
 
     @abstractmethod
@@ -428,12 +436,26 @@ class BaseConnector(ABC):
 
 
 def _has_time_zone(data_type: str) -> bool:
+    normalized = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", data_type.strip().lower())
     return (
-        "with time zone" in data_type
-        or data_type.endswith("timestamptz")
-        or data_type.endswith("_ltz")
-        or data_type.endswith("_tz")
+        "with time zone" in normalized
+        or normalized.endswith("timestamptz")
+        or normalized.endswith("_ltz")
+        or normalized.endswith("_tz")
     )
+
+
+def _increment_column_type(column: dict) -> object:
+    """Include timestamp precision for increment SQL without changing schema types."""
+    data_type = column.get("type")
+    precision = column.get("datetime_precision")
+    if (
+        isinstance(data_type, str)
+        and data_type.strip().lower().startswith("timestamp")
+        and precision is not None
+    ):
+        return f"{data_type}({int(precision)})"
+    return data_type
 
 
 def _has_submicrosecond_precision(data_type: object) -> bool:

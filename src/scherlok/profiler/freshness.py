@@ -1,5 +1,6 @@
 """Table freshness profiling — last update detection."""
 
+import re
 from collections.abc import Sequence
 from datetime import date, datetime, time, timezone
 
@@ -13,6 +14,7 @@ FRESHNESS_SOURCE = "freshness_source"
 FRESHNESS_COLUMN = "freshness_column"
 SOURCE_METADATA = "metadata"
 SOURCE_COLUMN = "column"
+_SUBMICROSECOND_FRACTION = re.compile(r"(\.\d{6})\d+")
 
 # Load and update timestamps, most telling first (#87). No other column is
 # read: the age saved for a column gives its latest value away, and a name
@@ -179,6 +181,9 @@ def _as_utc_datetime(value: object) -> datetime | None:
     elif isinstance(value, date):
         moment = datetime.combine(value, time.min)
     elif isinstance(value, str):
+        # Python 3.10 accepts at most six fractional digits. Keep those for
+        # age checks; increment cursors retain their original higher precision.
+        value = _SUBMICROSECOND_FRACTION.sub(r"\1", value, count=1)
         try:
             moment = datetime.fromisoformat(value)
         except ValueError:

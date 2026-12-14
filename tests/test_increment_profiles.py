@@ -54,14 +54,46 @@ def test_increment_column_prefers_insert_time_over_update_time():
 def test_increment_watermark_rejects_future_values_and_keeps_native_precision():
     future = datetime.now(timezone.utc) + timedelta(minutes=6)
     nanosecond_value = "2026-12-10 12:00:00.123456789 +00:00"
+    nanosecond_future = future.strftime("%Y-%m-%d %H:%M:%S.%f") + "789 +00:00"
 
     assert _valid_increment_watermark(future, "orders", "loaded_at", "timestamp") is None
+    assert (
+        _valid_increment_watermark(nanosecond_future, "orders", "loaded_at", "TIMESTAMP_NS")
+        is None
+    )
     assert _normalize_increment_watermark("2026-12-10", "date") == date(2026, 12, 10)
     assert (
         _normalize_increment_watermark("2026-12-10T00:00:00+00:00", "date")
         == date(2026, 12, 10)
     )
     assert _normalize_increment_watermark(nanosecond_value, "TIMESTAMP_TZ(9)") == nanosecond_value
+
+
+@requires_duckdb
+def test_profile_and_detect_seeds_nanosecond_increment_watermark(tmp_path):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    connector._conn = duckdb.connect(str(tmp_path / "nanosecond.duckdb"))
+    connector._conn.execute(
+        "CREATE TABLE events (loaded_at TIMESTAMP_NS, reading DOUBLE)"
+    )
+    connector._conn.execute(
+        "INSERT INTO events VALUES "
+        "('2026-12-10 12:00:00.123456789', 1.0), "
+        "('2026-12-10 12:00:00.123456790', 2.0)"
+    )
+    store = ProfileStore(tmp_path / "nanosecond-profiles.db")
+
+    profile_and_detect(connector, store, "events")
+
+    watermark = store.get_latest_profile(
+        "events", f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    )
+    assert watermark is not None
+    assert watermark[LAST_MODIFIED] == "2026-12-10 12:00:00.12345679"
 
 
 def _setup(tmp_path, *, save_baseline=True, reading_value=1.0):

@@ -98,7 +98,35 @@ class TestSnowflakeConnector:
 
         columns = connector.get_columns("events")
 
-        assert columns[0]["type"] == "TIMESTAMP_NTZ(9)"
+        assert columns[0]["type"] == "TIMESTAMP_NTZ"
+        assert columns[0]["datetime_precision"] == 9
+
+        from scherlok.profiler.schema import profile_schema
+
+        assert profile_schema(connector, "events") == {
+            "columns": [{"name": "loaded_at", "type": "TIMESTAMP_NTZ", "nullable": False}]
+        }
+
+    @pytest.mark.parametrize(
+        ("data_type", "format_model"),
+        [
+            ("TIMESTAMP_NTZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9"),
+            ("TIMESTAMP_TZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM"),
+            ("TIMESTAMP_LTZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM"),
+        ],
+    )
+    def test_get_latest_timestamp_uses_explicit_nanosecond_format(self, data_type, format_model):
+        from scherlok.connectors.snowflake import SnowflakeConnector
+
+        connector = SnowflakeConnector("snowflake://acc/db/schema")
+        captured = {}
+        connector._fetch_one = lambda sql, parameters=None: captured.update(
+            sql=sql, parameters=parameters
+        ) or {"latest": "2026-12-10 12:00:00.123456789"}
+
+        connector.get_latest_timestamp("events", "loaded_at", data_type)
+
+        assert f"TO_VARCHAR(MAX(\"LOADED_AT\"), '{format_model}')" in captured["sql"]
 
     @patch("scherlok.connectors.snowflake.SnowflakeConnector._query")
     def test_get_column_stats(self, mock_query):

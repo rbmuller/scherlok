@@ -8,6 +8,8 @@ from scherlok.connectors.base import (
     TABLE_NAME_SEPARATOR,
     BaseConnector,
     RelationNamespace,
+    _has_submicrosecond_precision,
+    _has_time_zone,
     quote_ansi_identifier,
 )
 
@@ -221,16 +223,25 @@ class SnowflakeConnector(BaseConnector):
         return [
             {
                 "name": r["column_name"].lower(),
-                "type": (
-                    f"{r['data_type']}({r['datetime_precision']})"
+                "type": r["data_type"],
+                "nullable": r["is_nullable"] == "YES",
+                **(
+                    {"datetime_precision": int(r["datetime_precision"])}
                     if r.get("datetime_precision") is not None
                     and str(r["data_type"]).upper().startswith("TIMESTAMP")
-                    else r["data_type"]
+                    else {}
                 ),
-                "nullable": r["is_nullable"] == "YES",
             }
             for r in rows
         ]
+
+    def _latest_watermark_value(self, quoted_column: str, data_type: object) -> str:
+        if not _has_submicrosecond_precision(data_type):
+            return super()._latest_watermark_value(quoted_column, data_type)
+        format_model = "YYYY-MM-DD HH24:MI:SS.FF9"
+        if _has_time_zone(str(data_type or "")):
+            format_model += " TZH:TZM"
+        return f"TO_VARCHAR(MAX({quoted_column}), '{format_model}')"
 
     def get_column_stats(self, table: str, column: str) -> dict:
         """Calculate statistics for a column."""

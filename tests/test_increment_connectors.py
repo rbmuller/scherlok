@@ -342,15 +342,45 @@ def test_snowflake_increment_query_keeps_timestamp_nine_precision():
     connector._fetch_one = fetch_one
     stats = connector.get_table_stats(
         "events",
-        [{"name": "loaded_at", "type": "TIMESTAMP_NTZ(9)"}],
+        [{"name": "loaded_at", "type": "TIMESTAMP_NTZ", "datetime_precision": 9}],
         freshness_column="loaded_at",
         after=watermark,
     )
 
-    assert 'CAST(MAX("LOADED_AT") AS VARCHAR) AS increment_watermark' in captured["sql"]
+    assert (
+        'TO_VARCHAR(MAX("LOADED_AT"), \'YYYY-MM-DD HH24:MI:SS.FF9\') AS increment_watermark'
+        in captured["sql"]
+    )
     assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_NTZ(9))' in captured["sql"]
     assert captured["parameters"] == (watermark,)
     assert stats.watermark == "2026-12-10 12:00:00.123456790"
+
+
+def test_snowflake_increment_query_formats_timezone_watermark_explicitly():
+    connector = _snowflake()
+    captured = {}
+
+    def fetch_one(sql, parameters=None):
+        captured.update(sql=sql, parameters=parameters)
+        return {
+            "increment_row_count": 1,
+            "increment_watermark": "2026-12-10 12:00:00.123456790 +00:00",
+            "increment_null_count_0": 0,
+        }
+
+    connector._fetch_one = fetch_one
+    connector.get_table_stats(
+        "events",
+        [{"name": "loaded_at", "type": "TIMESTAMP_TZ", "datetime_precision": 9}],
+        freshness_column="loaded_at",
+        after="2026-12-10 12:00:00.123456789 +00:00",
+    )
+
+    assert (
+        'TO_VARCHAR(MAX("LOADED_AT"), \'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM\') '
+        "AS increment_watermark"
+    ) in captured["sql"]
+    assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_TZ(9))' in captured["sql"]
 
 
 def test_bigquery_increment_query_rejects_multiple_parameters():
@@ -389,6 +419,30 @@ def test_duckdb_increment_watermark_preserves_nanoseconds():
     assert duckdb is not None
     assert stats.row_count == 1
     assert stats.watermark == watermark
+
+
+def test_duckdb_increment_query_preserves_percent_identifiers():
+    pytest.importorskip("duckdb")
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    assert connector.connect()
+    connector._conn.execute('CREATE TABLE "events%" ("loaded_%" DATE, "growth_%" DOUBLE)')
+    connector._conn.execute(
+        'INSERT INTO "events%" VALUES (DATE \'2026-12-10\', 2.0), '
+        '(DATE \'2026-12-11\', 4.0)'
+    )
+
+    columns = connector.get_columns("events%")
+    stats = connector.get_table_stats(
+        "events%",
+        columns,
+        freshness_column="loaded_%",
+        after=date(2026, 12, 10),
+    )
+
+    assert stats.row_count == 1
+    assert stats.columns["growth_%"]["mean"] == 4.0
 
 
 def _postgres():

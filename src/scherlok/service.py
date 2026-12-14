@@ -76,7 +76,7 @@ INCREMENT_PROFILE = "increment"
 INCREMENT_WATERMARK_PROFILE_PREFIX = "increment_watermark:"
 MIN_INCREMENT_COLUMN_SAMPLE_ROWS = 20
 INCREMENT_FUTURE_TOLERANCE = timedelta(minutes=5)
-INCREMENT_FUTURE_RE = re.compile(r"\.(\d+)")
+FRACTION_DIGITS_RE = re.compile(r"\.(\d+)")
 
 # Checks `inspect_table` can leave out (#110).
 CHECK_VOLUME = "volume"
@@ -263,7 +263,8 @@ def inspect_table(
             else detect_volume_anomalies(table, current_vol, stored_vol, history=volume_history)
         )
 
-    current_sch = profile_schema(connector, table)
+    columns = connector.get_columns(table)
+    current_sch = profile_schema(connector, table, columns)
     stored_sch = store.get_latest_profile(table, SCHEMA_PROFILE)
     if stored_sch:
         anomalies.extend(detect_schema_drift(table, current_sch, stored_sch))
@@ -280,7 +281,6 @@ def inspect_table(
 
     current_increment: dict | None = None
     increment_watermarks: dict[str, dict] = {}
-    columns = (current_sch or {}).get("columns", [])
     increment_col = increment_column(columns)
     if (
         increment_col is not None
@@ -510,7 +510,7 @@ def _normalize_increment_watermark(
     if (
         isinstance(value, str)
         and _has_submicrosecond_precision(data_type)
-        and (match := INCREMENT_FUTURE_RE.search(value))
+        and (match := FRACTION_DIGITS_RE.search(value))
         and len(match.group(1)) > 6
     ):
         return value
@@ -526,7 +526,16 @@ def _has_submicrosecond_precision(data_type: object) -> bool:
 
 
 def _column_type(columns: list[dict], name: str) -> object:
-    return next((column.get("type") for column in columns if column.get("name") == name), None)
+    column = next((column for column in columns if column.get("name") == name), {})
+    data_type = column.get("type")
+    precision = column.get("datetime_precision")
+    if (
+        isinstance(data_type, str)
+        and data_type.strip().lower().startswith("timestamp")
+        and precision is not None
+    ):
+        return f"{data_type}({int(precision)})"
+    return data_type
 
 
 def _error_summary(error: Exception) -> str:
