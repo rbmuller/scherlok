@@ -211,7 +211,7 @@ class SnowflakeConnector(BaseConnector):
     def get_columns(self, table: str) -> list[dict]:
         """Return column metadata from INFORMATION_SCHEMA."""
         sql = (
-            f"SELECT column_name, data_type, is_nullable "
+            f"SELECT column_name, data_type, is_nullable, datetime_precision "
             f"FROM {self._database_metadata(_COLUMNS_VIEW)} "
             f"WHERE table_schema = %s "
             f"AND table_name = %s "
@@ -221,7 +221,12 @@ class SnowflakeConnector(BaseConnector):
         return [
             {
                 "name": r["column_name"].lower(),
-                "type": r["data_type"],
+                "type": (
+                    f"{r['data_type']}({r['datetime_precision']})"
+                    if r.get("datetime_precision") is not None
+                    and str(r["data_type"]).upper().startswith("TIMESTAMP")
+                    else r["data_type"]
+                ),
                 "nullable": r["is_nullable"] == "YES",
             }
             for r in rows

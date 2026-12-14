@@ -82,6 +82,25 @@ class TestSnowflakeConnector:
         assert cols[1]["nullable"] is True
 
     @patch("scherlok.connectors.snowflake.SnowflakeConnector._query")
+    def test_get_columns_preserves_timestamp_precision(self, mock_query):
+        from scherlok.connectors.snowflake import SnowflakeConnector
+
+        mock_query.return_value = [
+            {
+                "column_name": "LOADED_AT",
+                "data_type": "TIMESTAMP_NTZ",
+                "is_nullable": "NO",
+                "datetime_precision": 9,
+            }
+        ]
+        connector = SnowflakeConnector("snowflake://acc/db/schema")
+        connector._conn = MagicMock()
+
+        columns = connector.get_columns("events")
+
+        assert columns[0]["type"] == "TIMESTAMP_NTZ(9)"
+
+    @patch("scherlok.connectors.snowflake.SnowflakeConnector._query")
     def test_get_column_stats(self, mock_query):
         from scherlok.connectors.snowflake import SnowflakeConnector
 

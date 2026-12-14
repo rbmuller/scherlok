@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from scherlok.connectors.base import (
+    INCREMENT_WATERMARK_PARAMETER_NAME,
     STAT_DISTINCT_COUNT,
     STAT_DISTINCT_COUNT_ALIAS,
     STAT_INVALID_NUMERIC_COUNT,
@@ -255,17 +256,15 @@ class BigQueryConnector(BaseConnector):
         self, sql: str, parameters: Sequence[Any] | None = None
     ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
-        query_parameters = (
-            [
-                (
-                    "increment_after",
-                    _bigquery_parameter_type(parameters[0]),
-                    parameters[0],
-                )
-            ]
-            if parameters is not None
-            else None
-        )
+        if parameters is not None and len(parameters) != 1:
+            raise ValueError("BigQuery increment queries require exactly one watermark parameter.")
+        query_parameters = None if parameters is None else [
+            (
+                INCREMENT_WATERMARK_PARAMETER_NAME,
+                _bigquery_parameter_type(parameters[0]),
+                parameters[0],
+            )
+        ]
         if query_parameters is None:
             return self._query(sql)[0]
         return self._query(sql, query_parameters)[0]
@@ -417,7 +416,7 @@ class BigQueryConnector(BaseConnector):
         columns: Sequence[dict],
         *,
         freshness_column: str | None = None,
-        after: datetime | None = None,
+        after: date | datetime | str | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Calculate statistics in one billed query per chunk of columns."""
         if freshness_column is not None or after is not None:
@@ -539,11 +538,13 @@ class BigQueryConnector(BaseConnector):
         return result
 
     def _parameter_placeholder(self) -> str:
-        return "@increment_after"
+        return f"@{INCREMENT_WATERMARK_PARAMETER_NAME}"
 
     def _increment_watermark_parameter(
-        self, watermark: datetime, data_type: object
-    ) -> date | datetime:
+        self, watermark: date | datetime | str, data_type: object
+    ) -> date | datetime | str:
+        if isinstance(watermark, str):
+            return watermark
         if str(data_type or "").strip().upper() == "TIMESTAMP":
             return watermark.astimezone(timezone.utc)
         return super()._increment_watermark_parameter(watermark, data_type)

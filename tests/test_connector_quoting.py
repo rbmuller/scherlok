@@ -47,7 +47,8 @@ SNOWFLAKE_TABLES_SQL = (
     "WHERE table_schema = %s AND table_type IN ('BASE TABLE', 'VIEW') ORDER BY table_name"
 )
 SNOWFLAKE_COLUMNS_SQL = (
-    'SELECT column_name, data_type, is_nullable FROM "{database}".information_schema.columns '
+    'SELECT column_name, data_type, is_nullable, datetime_precision '
+    'FROM "{database}".information_schema.columns '
     "WHERE table_schema = %s AND table_name = %s ORDER BY ordinal_position"
 )
 SNOWFLAKE_LAST_ALTERED_SQL = (

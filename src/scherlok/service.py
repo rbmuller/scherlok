@@ -9,21 +9,38 @@ transport; it takes a connector + store and returns plain data.
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from scherlok.alerter.exitcode import FAIL_ON_CRITICAL, fails_gate, normalize_fail_on
-from scherlok.connectors.base import STAT_MEAN, STAT_NULL_COUNT, BaseConnector, IncrementStats
+from scherlok.connectors.base import (
+    ROW_COUNT,
+    STAT_MEAN,
+    STAT_NULL_COUNT,
+    BaseConnector,
+    IncrementStats,
+)
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
-from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT
+from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT, adaptive_baseline
 from scherlok.detector.anomaly import detect_volume_anomalies
 from scherlok.detector.anomaly_types import FRESHNESS_CRITICAL, TABLE_EMPTY
 from scherlok.detector.cardinality import detect_cardinality_anomalies
 from scherlok.detector.distribution_shift import detect_distribution_shift
-from scherlok.detector.fields import anomaly_details
+from scherlok.detector.fields import (
+    COLUMN,
+    METRIC_INCREMENT_MEAN,
+    METRIC_INCREMENT_NULL_RATE,
+    METRIC_INCREMENT_ROW_COUNT,
+    METRIC_MEAN,
+    METRIC_NULL_RATE,
+    METRIC_ROW_COUNT,
+    anomaly_details,
+)
 from scherlok.detector.freshness import detect_freshness_anomalies
 from scherlok.detector.new_table import (
     detect_new_table_anomalies,
@@ -39,7 +56,8 @@ from scherlok.profiler.freshness import (
     LAST_MODIFIED,
     SOURCE_COLUMN,
     _as_utc_datetime,
-    freshness_column,
+    increment_column,
+    is_increment_update_column,
     profile_freshness,
 )
 from scherlok.profiler.schema import profile_schema
@@ -56,7 +74,9 @@ SCHEMA_PROFILE = "schema"
 FRESHNESS_PROFILE = "freshness"
 INCREMENT_PROFILE = "increment"
 INCREMENT_WATERMARK_PROFILE_PREFIX = "increment_watermark:"
-INCREMENT_PENDING_PROFILE_PREFIX = "increment_pending:"
+MIN_INCREMENT_COLUMN_SAMPLE_ROWS = 20
+INCREMENT_FUTURE_TOLERANCE = timedelta(minutes=5)
+INCREMENT_FUTURE_RE = re.compile(r"\.(\d+)")
 
 # Checks `inspect_table` can leave out (#110).
 CHECK_VOLUME = "volume"
@@ -100,6 +120,8 @@ SCOPE_SCHEME_ALIASES = {"postgres": SCOPE_SCHEME_POSTGRES}
 # `host/db` and `host:5432/db` (as `scherlok dbt` writes it) are one database.
 SCOPE_DEFAULT_PORTS = {SCOPE_SCHEME_POSTGRES: 5432, "mysql": 3306}
 
+logger = logging.getLogger(__name__)
+
 
 class UnknownTablesError(ValueError):
     """Raised when requested tables are not visible on the connection."""
@@ -120,17 +142,6 @@ class TableReading:
     distributions: dict[str, dict] = field(default_factory=dict)
     increment: dict | None = None
     increment_watermarks: dict[str, dict] = field(default_factory=dict)
-    increment_pending: dict[str, list[dict]] = field(default_factory=dict)
-
-    def increment_pending_profiles(self) -> list[tuple[str, dict]]:
-        """Return unresolved critical increment findings, including empty clear markers."""
-        return [
-            (
-                f"{INCREMENT_PENDING_PROFILE_PREFIX}{column}",
-                {"column": column, "anomalies": anomalies},
-            )
-            for column, anomalies in self.increment_pending.items()
-        ]
 
     def increment_watermark_profiles(self) -> list[tuple[str, dict]]:
         """Return only the per-column cursors used to keep append batches separate."""
@@ -152,7 +163,6 @@ class TableReading:
         ]
         if self.increment is not None:
             profiles.append((INCREMENT_PROFILE, self.increment))
-        profiles.extend(self.increment_pending_profiles())
         profiles.extend(self.increment_watermark_profiles())
         return profiles
 
@@ -184,22 +194,28 @@ def profile_and_detect(
     unless the run finds a CRITICAL anomaly on the table: then behavioral
     profiles are withheld, so the broken state never becomes the reference
     and the anomaly is reported again until the data recovers or the table is
-    re-profiled (#116). Increment watermarks still advance: they are scan
-    cursors, not behavioral baselines, and keeping them current preserves the
-    boundary between consecutive loads. Critical increment findings are kept
-    separately and repeated until a later load recovers. WARNING and INFO findings
-    are learned.
+    re-profiled (#116). On persisted runs, increment watermarks still advance:
+    they are scan cursors, not behavioral baselines, and keeping them current
+    preserves the boundary between consecutive loads. An increment finding
+    describes the batch observed on that run and is not repeated after its
+    cursor advances. WARNING and INFO findings are learned when the run is
+    persisted.
 
     With ``persist=False`` nothing is saved: the current state is compared with
-    the baseline and discarded. A gate needs this, because a saved failing run
+    the baseline and discarded. Increment scans are also skipped on these
+    locked runs, so rows accumulate for the next unlocked run without repeatedly
+    rechecking one growing batch. A gate needs this, because a saved failing run
     becomes the next baseline and a simple retry would then pass.
     """
-    anomalies, reading = inspect_table(connector, store, table)
+    anomalies, reading = inspect_table(
+        connector,
+        store,
+        table,
+        skip_increments=not persist,
+    )
     if persist:
         if blocks_baseline(anomalies):
-            state_profiles = (
-                reading.increment_pending_profiles() + reading.increment_watermark_profiles()
-            )
+            state_profiles = reading.increment_watermark_profiles()
             if state_profiles:
                 store.save_profiles(table, state_profiles)
         else:
@@ -213,6 +229,7 @@ def inspect_table(
     table: str,
     *,
     skip: Collection[str] = frozenset(),
+    skip_increments: bool = False,
 ) -> tuple[list[dict], TableReading]:
     """Profile one table and detect anomalies against its stored baseline. Saves nothing.
 
@@ -263,84 +280,95 @@ def inspect_table(
 
     current_increment: dict | None = None
     increment_watermarks: dict[str, dict] = {}
-    increment_pending: dict[str, list[dict]] = {}
-    increment_column = freshness_column((current_sch or {}).get("columns", []))
-    if increment_column is not None and CHECK_FRESHNESS not in skip:
-        watermark_type = _increment_watermark_profile_type(increment_column)
+    columns = (current_sch or {}).get("columns", [])
+    increment_col = increment_column(columns)
+    if (
+        increment_col is not None
+        and CHECK_FRESHNESS not in skip
+        and not sampled
+        and not skip_increments
+    ):
+        data_type = _column_type(columns, increment_col)
+        watermark_type = _increment_watermark_profile_type(increment_col)
         stored_watermark_profile = store.get_latest_profile(table, watermark_type)
-        stored_pending_profile = store.get_latest_profile(
-            table,
-            _increment_pending_profile_type(increment_column),
-        )
-        stored_pending_anomalies = _stored_increment_pending(
-            stored_pending_profile,
-            increment_column,
-        )
         previous_watermark = _stored_increment_watermark(
             stored_watermark_profile,
-            increment_column,
+            table,
+            increment_col,
+            data_type,
         )
         if previous_watermark is None:
             seeded_watermark = _seed_increment_watermark(
                 connector,
                 table,
-                increment_column,
+                increment_col,
                 current_fresh,
+                data_type,
             )
             if seeded_watermark is not None:
-                increment_watermarks[increment_column] = _increment_watermark_profile(
-                    increment_column,
+                increment_watermarks[increment_col] = _increment_watermark_profile(
+                    increment_col,
                     seeded_watermark,
+                    data_type,
                 )
         else:
-            stats = connector.get_table_stats(
-                table,
-                (current_sch or {}).get("columns", []),
-                freshness_column=increment_column,
-                after=previous_watermark,
-            )
-            next_watermark = (
-                _as_utc_datetime(stats.watermark)
-                if isinstance(stats, IncrementStats) and stats.row_count > 0
-                else None
-            )
-            if isinstance(stats, IncrementStats) and stats.row_count > 0 and next_watermark:
-                current_increment = _increment_profile(stats, increment_column)
-                increment_watermarks[increment_column] = _increment_watermark_profile(
-                    increment_column,
-                    next_watermark,
+            try:
+                stats = connector.get_table_stats(
+                    table,
+                    columns,
+                    freshness_column=increment_col,
+                    after=previous_watermark,
                 )
-                stored_increment = store.get_latest_profile(table, INCREMENT_PROFILE)
-                current_increment_anomalies: list[dict] = []
-                if stored_increment is not None:
-                    increment_history = store.get_profile_history(
+                next_watermark = (
+                    _valid_increment_watermark(
+                        stats.watermark,
                         table,
-                        INCREMENT_PROFILE,
-                        days=None,
-                        limit=ADAPTIVE_HISTORY_LIMIT,
+                        increment_col,
+                        data_type,
                     )
-                    matching_history = _matching_increment_history(
-                        stored_increment,
-                        increment_history,
-                        increment_column,
-                    )
-                    if matching_history is not None:
-                        current_increment_anomalies = _increment_anomalies(
+                    if isinstance(stats, IncrementStats) and stats.row_count > 0
+                    else None
+                )
+                if isinstance(stats, IncrementStats) and stats.row_count > 0 and next_watermark:
+                    current_increment = _increment_profile(stats, increment_col)
+                    stored_increment = store.get_latest_profile(table, INCREMENT_PROFILE)
+                    if stored_increment is not None:
+                        increment_history = store.get_profile_history(
                             table,
-                            current_increment,
-                            stored_increment,
-                            matching_history,
+                            INCREMENT_PROFILE,
+                            days=None,
+                            limit=ADAPTIVE_HISTORY_LIMIT,
                         )
-                        anomalies.extend(current_increment_anomalies)
-                if blocks_baseline(current_increment_anomalies):
-                    increment_pending[increment_column] = current_increment_anomalies
-                elif stored_pending_anomalies:
-                    increment_pending[increment_column] = []
-            elif stored_pending_anomalies:
-                anomalies.extend(stored_pending_anomalies)
-                increment_pending[increment_column] = stored_pending_anomalies
+                        matching_history = _matching_increment_history(
+                            stored_increment,
+                            increment_history,
+                            increment_col,
+                        )
+                        if matching_history is not None:
+                            anomalies.extend(
+                                _increment_anomalies(
+                                    table,
+                                    current_increment,
+                                    stored_increment,
+                                    matching_history,
+                                    update_timestamp=is_increment_update_column(increment_col),
+                                )
+                            )
+                    increment_watermarks[increment_col] = _increment_watermark_profile(
+                        increment_col,
+                        next_watermark,
+                        data_type,
+                    )
+            except Exception as error:
+                current_increment = None
+                logger.warning(
+                    "Skipping increment profile for %s.%s after %s: %s",
+                    table,
+                    increment_col,
+                    type(error).__name__,
+                    _error_summary(error),
+                )
 
-    columns = (current_sch or {}).get("columns", [])
     current_dists = profile_distributions(
         connector, table, columns, current_vol["row_count"]
     )
@@ -392,7 +420,6 @@ def inspect_table(
         distributions=current_dists,
         increment=current_increment,
         increment_watermarks=increment_watermarks,
-        increment_pending=increment_pending,
     )
 
 
@@ -400,28 +427,21 @@ def _increment_watermark_profile_type(column: str) -> str:
     return f"{INCREMENT_WATERMARK_PROFILE_PREFIX}{column}"
 
 
-def _increment_pending_profile_type(column: str) -> str:
-    return f"{INCREMENT_PENDING_PROFILE_PREFIX}{column}"
-
-
-def _stored_increment_pending(profile: dict | None, column: str) -> list[dict]:
-    """Return saved unresolved increment findings for the matching load-time column."""
-    if profile is None or profile.get("column") != column:
-        return []
-    anomalies = profile.get("anomalies")
-    if not isinstance(anomalies, list) or not all(isinstance(item, dict) for item in anomalies):
-        return []
-    return anomalies
-
-
 def _stored_increment_watermark(
     profile: dict | None,
+    table: str,
     freshness_column: str,
-) -> datetime | None:
-    """Return the saved UTC watermark only for the matching load-time column."""
+    data_type: object,
+) -> date | datetime | str | None:
+    """Return the saved watermark only for the matching load-time column."""
     if profile is None or profile.get(FRESHNESS_COLUMN) != freshness_column:
         return None
-    return _as_utc_datetime(profile.get(LAST_MODIFIED))
+    return _valid_increment_watermark(
+        profile.get(LAST_MODIFIED),
+        table,
+        freshness_column,
+        data_type,
+    )
 
 
 def _seed_increment_watermark(
@@ -429,37 +449,120 @@ def _seed_increment_watermark(
     table: str,
     freshness_column_name: str,
     current_fresh: dict,
-) -> datetime | None:
+    data_type: object,
+) -> date | datetime | str | None:
     """Establish a column-specific watermark without depending on metadata freshness."""
-    if (
+    if not _has_submicrosecond_precision(data_type) and (
         current_fresh.get(FRESHNESS_SOURCE) == SOURCE_COLUMN
         and current_fresh.get(FRESHNESS_COLUMN) == freshness_column_name
     ):
-        return _as_utc_datetime(current_fresh.get(LAST_MODIFIED))
-    try:
-        latest = connector.get_latest_timestamp(table, freshness_column_name)
-    except Exception:
+        latest = current_fresh.get(LAST_MODIFIED)
+    else:
+        try:
+            latest = connector.get_latest_timestamp(table, freshness_column_name, data_type)
+        except Exception as error:
+            logger.warning(
+                "Skipping increment profile for %s.%s after %s: %s",
+                table,
+                freshness_column_name,
+                type(error).__name__,
+                _error_summary(error),
+            )
+            return None
+    return _valid_increment_watermark(latest, table, freshness_column_name, data_type)
+
+
+def _valid_increment_watermark(
+    value: object,
+    table: str,
+    column: str,
+    data_type: object,
+) -> date | datetime | str | None:
+    """Normalize a cursor and reject invalid or implausibly future timestamps."""
+    normalized = _normalize_increment_watermark(value, data_type)
+    moment = _as_utc_datetime(value)
+    if normalized is None or moment is None:
         return None
-    return _as_utc_datetime(latest)
+    if moment > datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE:
+        logger.warning(
+            "Skipping increment profile for %s.%s: watermark is more than five minutes "
+            "in the future.",
+            table,
+            column,
+        )
+        return None
+    return normalized
 
 
-def _increment_watermark_profile(freshness_column_name: str, watermark: datetime) -> dict:
+def _normalize_increment_watermark(
+    value: object,
+    data_type: object,
+) -> date | datetime | str | None:
+    normalized_type = str(data_type or "").strip().lower()
+    if normalized_type == "date":
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        if isinstance(value, str):
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                pass
+    if (
+        isinstance(value, str)
+        and _has_submicrosecond_precision(data_type)
+        and (match := INCREMENT_FUTURE_RE.search(value))
+        and len(match.group(1)) > 6
+    ):
+        return value
+    return _as_utc_datetime(value)
+
+
+def _has_submicrosecond_precision(data_type: object) -> bool:
+    normalized = str(data_type or "").strip().lower()
+    if "timestamp_ns" in normalized:
+        return True
+    match = re.search(r"\((\d+)\)", normalized)
+    return match is not None and int(match.group(1)) > 6
+
+
+def _column_type(columns: list[dict], name: str) -> object:
+    return next((column.get("type") for column in columns if column.get("name") == name), None)
+
+
+def _error_summary(error: Exception) -> str:
+    """Keep an error reason useful without flooding logs with driver tracebacks."""
+    message = str(error).splitlines()[0].strip()
+    return message[:240] if message else "no driver message"
+
+
+def _increment_watermark_profile(
+    freshness_column_name: str,
+    watermark: date | datetime | str,
+    data_type: object,
+) -> dict:
+    if isinstance(watermark, str):
+        last_modified = watermark
+    elif str(data_type or "").strip().lower() == "date" and isinstance(watermark, date):
+        last_modified = watermark.isoformat()
+    else:
+        moment = _as_utc_datetime(watermark)
+        last_modified = moment.isoformat() if moment is not None else None
     return {
         FRESHNESS_COLUMN: freshness_column_name,
-        LAST_MODIFIED: watermark.isoformat(),
+        LAST_MODIFIED: last_modified,
     }
 
 
 def _increment_profile(stats: IncrementStats, freshness_column: str) -> dict:
     """Keep only aggregate row counts, NULL counts/rates, and numeric means."""
     return {
-        "row_count": stats.row_count,
+        ROW_COUNT: stats.row_count,
         FRESHNESS_COLUMN: freshness_column,
         "columns": {
             name: {
-                "null_count": values[STAT_NULL_COUNT],
+                STAT_NULL_COUNT: values[STAT_NULL_COUNT],
                 "null_rate": round(values[STAT_NULL_COUNT] / stats.row_count, 4),
-                "mean": values[STAT_MEAN],
+                STAT_MEAN: values[STAT_MEAN],
             }
             for name, values in stats.columns.items()
         },
@@ -486,42 +589,98 @@ def _increment_anomalies(
     current: dict,
     stored: dict,
     history: list[dict],
+    *,
+    update_timestamp: bool = False,
 ) -> list[dict]:
     """Compare per-load aggregates with their prior median/MAD history."""
-    anomalies = detect_volume_anomalies(
+    raw_anomalies = detect_volume_anomalies(
         table,
         current,
         stored,
         history=history,
     )
     stored_columns = stored.get("columns", {})
-    for name, current_column in current.get("columns", {}).items():
-        stored_column = stored_columns.get(name)
-        if stored_column is None:
+    column_histories: dict[str, list[dict]] = {}
+    if current.get(ROW_COUNT, 0) >= MIN_INCREMENT_COLUMN_SAMPLE_ROWS:
+        for name, current_column in current.get("columns", {}).items():
+            stored_column = stored_columns.get(name)
+            if stored_column is None:
+                continue
+            column_history = [
+                profile["columns"][name]
+                for profile in history
+                if name in profile.get("columns", {})
+            ]
+            column_histories[name] = column_history
+            raw_anomalies.extend(
+                detect_nullability_anomalies(
+                    table,
+                    name,
+                    current_column,
+                    stored_column,
+                    history=column_history,
+                )
+            )
+            raw_anomalies.extend(
+                detect_distribution_shift(
+                    table,
+                    name,
+                    current_column,
+                    stored_column,
+                    history=column_history,
+                )
+            )
+
+    anomalies: list[dict] = []
+    for anomaly in raw_anomalies:
+        original_metric = anomaly.get("metric")
+        if original_metric == METRIC_ROW_COUNT:
+            metric = METRIC_INCREMENT_ROW_COUNT
+            history_for_metric = history
+            history_key = ROW_COUNT
+            hint = (
+                "The number of recently updated rows changed; check update activity and the run "
+                "schedule."
+                if update_timestamp
+                else "The number of rows in this load changed; check the input window and "
+                "ingestion job."
+            )
+        elif original_metric == METRIC_NULL_RATE:
+            metric = METRIC_INCREMENT_NULL_RATE
+            history_for_metric = column_histories.get(anomaly.get(COLUMN), [])
+            history_key = "null_rate"
+            hint = (
+                "The NULL rate among recently updated rows changed; check updates to this field."
+                if update_timestamp
+                else "The NULL rate in this load changed; check fields and joins in the incoming "
+                "batch."
+            )
+        elif original_metric == METRIC_MEAN:
+            metric = METRIC_INCREMENT_MEAN
+            history_for_metric = column_histories.get(anomaly.get(COLUMN), [])
+            history_key = STAT_MEAN
+            hint = "A numeric mean in this load changed; check source values and conversions."
+            if update_timestamp:
+                hint = "A numeric mean among recently updated rows changed; check update values."
+        else:
+            anomalies.append(anomaly)
             continue
-        column_history = [
-            profile["columns"][name]
-            for profile in history
-            if name in profile.get("columns", {})
-        ]
-        anomalies.extend(
-            detect_nullability_anomalies(
-                table,
-                name,
-                current_column,
-                stored_column,
-                history=column_history,
+
+        capped = update_timestamp or adaptive_baseline(history_for_metric, history_key) is None
+        increment_label = "Update-time" if update_timestamp else "New-row"
+        adjusted = {
+            **anomaly,
+            "metric": metric,
+            "hint": hint,
+            "message": f"{increment_label} increment: {anomaly['message']}",
+        }
+        if capped and anomaly["severity"] == Severity.CRITICAL:
+            adjusted["severity"] = Severity.WARNING
+            reason = (
+                "update-time cursor" if update_timestamp else "limited increment history"
             )
-        )
-        anomalies.extend(
-            detect_distribution_shift(
-                table,
-                name,
-                current_column,
-                stored_column,
-                history=column_history,
-            )
-        )
+            adjusted["message"] += f" (severity capped at WARNING because of {reason})"
+        anomalies.append(adjusted)
     return anomalies
 
 

@@ -289,6 +289,108 @@ def test_increment_numeric_type_detection_excludes_mysql_boolean_tinyint():
     assert not is_numeric_type("tinyint(1)")
 
 
+@pytest.mark.parametrize("data_type", ["DECIMAL(10,2)[]", "ARRAY<DECIMAL(10,2)>", "LIST<DOUBLE>"])
+def test_increment_numeric_type_detection_excludes_arrays(data_type):
+    assert not is_numeric_type(data_type)
+
+
+def test_increment_query_escapes_percent_in_quoted_identifiers():
+    connector = _postgres()
+    watermark = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    captured = {}
+
+    def fetch_one(sql, parameters=None):
+        captured.update(sql=sql, parameters=parameters)
+        return {
+            "increment_row_count": 1,
+            "increment_watermark": watermark.replace(tzinfo=None),
+            "increment_null_count_0": 0,
+            "increment_null_count_1": 0,
+            "increment_mean_1": 2.0,
+        }
+
+    connector._fetch_one = fetch_one
+    connector.get_table_stats(
+        "events%",
+        [
+            {"name": "loaded_%", "type": "timestamp"},
+            {"name": "growth_%", "type": "numeric"},
+        ],
+        freshness_column="loaded_%",
+        after=watermark,
+    )
+
+    assert '"public"."events%%"' in captured["sql"]
+    assert '"loaded_%%" > %s' in captured["sql"]
+    assert 'COUNT("growth_%%")' in captured["sql"]
+    assert captured["parameters"] == (watermark.replace(tzinfo=None),)
+
+
+def test_snowflake_increment_query_keeps_timestamp_nine_precision():
+    connector = _snowflake()
+    watermark = "2026-12-10 12:00:00.123456789"
+    captured = {}
+
+    def fetch_one(sql, parameters=None):
+        captured.update(sql=sql, parameters=parameters)
+        return {
+            "increment_row_count": 1,
+            "increment_watermark": "2026-12-10 12:00:00.123456790",
+            "increment_null_count_0": 0,
+        }
+
+    connector._fetch_one = fetch_one
+    stats = connector.get_table_stats(
+        "events",
+        [{"name": "loaded_at", "type": "TIMESTAMP_NTZ(9)"}],
+        freshness_column="loaded_at",
+        after=watermark,
+    )
+
+    assert 'CAST(MAX("LOADED_AT") AS VARCHAR) AS increment_watermark' in captured["sql"]
+    assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_NTZ(9))' in captured["sql"]
+    assert captured["parameters"] == (watermark,)
+    assert stats.watermark == "2026-12-10 12:00:00.123456790"
+
+
+def test_bigquery_increment_query_rejects_multiple_parameters():
+    from scherlok.connectors.bigquery import BigQueryConnector
+
+    connector = BigQueryConnector("bigquery://project/dataset")
+    connector._query = lambda *_args, **_kwargs: pytest.fail("query should not execute")
+
+    with pytest.raises(ValueError, match="exactly one watermark parameter"):
+        connector._fetch_one("SELECT @increment_after", (date(2026, 12, 10), date(2026, 12, 11)))
+
+
+def test_duckdb_increment_watermark_preserves_nanoseconds():
+    duckdb = pytest.importorskip("duckdb")
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    assert connector.connect()
+    connector._conn.execute("CREATE TABLE events (loaded_at TIMESTAMP_NS, amount DOUBLE)")
+    connector._conn.execute(
+        "INSERT INTO events VALUES "
+        "('2026-12-10 12:00:00.123456789', 1.0), "
+        "('2026-12-10 12:00:00.123456790', 3.0)"
+    )
+    columns = connector.get_columns("events")
+    watermark = connector.get_latest_timestamp("events", "loaded_at", "TIMESTAMP_NS")
+    assert watermark == "2026-12-10 12:00:00.12345679"
+
+    stats = connector.get_table_stats(
+        "events",
+        columns,
+        freshness_column="loaded_at",
+        after="2026-12-10 12:00:00.123456789",
+    )
+
+    assert duckdb is not None
+    assert stats.row_count == 1
+    assert stats.watermark == watermark
+
+
 def _postgres():
     from scherlok.connectors.postgres import PostgresConnector
 

@@ -32,6 +32,22 @@ FRESHNESS_COLUMN_NAMES = (
     "inserted_at",
     "created_at",
 )
+# Increment profiles should describe newly inserted/loaded rows when a clear
+# load-time column exists. Update timestamps remain a fallback for existing
+# schemas, but their findings are deliberately less severe in the detector.
+INCREMENT_LOAD_COLUMN_NAMES = (
+    "loaded_at",
+    "_loaded_at",
+    "_etl_loaded_at",
+    "synced_at",
+    "_fivetran_synced",
+    "_airbyte_extracted_at",
+    "_sdc_batched_at",
+    "ingested_at",
+    "inserted_at",
+    "created_at",
+)
+INCREMENT_UPDATE_COLUMN_NAMES = ("updated_at", "modified_at", "dbt_updated_at")
 # Column types across the dialects: timestamp, timestamptz, TIMESTAMP_NTZ,
 # datetime(6), DATE...
 TEMPORAL_TYPE_PREFIXES = ("timestamp", "datetime")
@@ -54,6 +70,22 @@ def freshness_column(columns: Sequence[dict]) -> str | None:
         if _is_temporal(column.get("type")):
             by_lower.setdefault(column["name"].lower(), column["name"])
     return next((by_lower[name] for name in FRESHNESS_COLUMN_NAMES if name in by_lower), None)
+
+
+def increment_column(columns: Sequence[dict]) -> str | None:
+    """Prefer insertion/load timestamps, falling back to mutable update times."""
+    by_lower = {
+        column["name"].lower(): column["name"]
+        for column in columns
+        if _is_temporal(column.get("type")) and isinstance(column.get("name"), str)
+    }
+    names = (*INCREMENT_LOAD_COLUMN_NAMES, *INCREMENT_UPDATE_COLUMN_NAMES)
+    return next((by_lower[name] for name in names if name in by_lower), None)
+
+
+def is_increment_update_column(column: str) -> bool:
+    """Whether an increment cursor can move when existing rows are updated."""
+    return column.lower() in INCREMENT_UPDATE_COLUMN_NAMES
 
 
 def profile_freshness(

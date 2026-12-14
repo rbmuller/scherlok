@@ -1,7 +1,7 @@
 """DuckDB connector using duckdb."""
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -194,7 +194,7 @@ class DuckDBConnector(BaseConnector):
         columns: Sequence[dict],
         *,
         freshness_column: str | None = None,
-        after: datetime | None = None,
+        after: date | datetime | str | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Calculate column statistics in one query per chunk of columns."""
         if freshness_column is not None or after is not None:
@@ -269,10 +269,15 @@ class DuckDBConnector(BaseConnector):
     def _parameter_placeholder(self) -> str:
         return self.INCREMENT_PARAMETER_PLACEHOLDER
 
-    def get_latest_timestamp(self, table: str, column: str) -> Any:
+    def _watermark_placeholder(self, data_type: object) -> str:
+        if str(data_type or "").strip().upper() == "TIMESTAMP_NS":
+            return "CAST(? AS TIMESTAMP_NS)"
+        return super()._watermark_placeholder(data_type)
+
+    def get_latest_timestamp(self, table: str, column: str, data_type: object = None) -> Any:
         """``MAX(column)`` as a UTC timestamp without time zone; a DATE becomes its midnight."""
         self._conn.execute(SET_UTC_SESSION_SQL)
-        return super().get_latest_timestamp(table, column)
+        return super().get_latest_timestamp(table, column, data_type)
 
     def _latest_value(self, quoted_column: str) -> str:
         return f"CAST(MAX({quoted_column}) AS TIMESTAMP)"

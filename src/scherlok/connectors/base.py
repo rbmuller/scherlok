@@ -1,5 +1,6 @@
 """Abstract base connector for database backends."""
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ _LATEST_ALIAS = "latest"
 TABLE_STATS_CHUNK_SIZE = 50
 INCREMENT_ROW_COUNT = "increment_row_count"
 INCREMENT_WATERMARK = "increment_watermark"
+INCREMENT_WATERMARK_PARAMETER_NAME = "increment_after"
 INCREMENT_NULL_COUNT_ALIAS = "increment_null_count_{}"
 INCREMENT_MEAN_ALIAS = "increment_mean_{}"
 NUMERIC_TYPE_NAMES = frozenset({
@@ -67,15 +69,18 @@ class IncrementStats:
 
     row_count: int
     columns: dict[str, dict[str, int | float | None]]
-    watermark: date | datetime | None
+    watermark: date | datetime | str | None
 
 
 def is_numeric_type(data_type: object) -> bool:
     """Whether warehouse metadata describes a scalar numeric column."""
     if not isinstance(data_type, str):
         return False
-    normalized = data_type.strip().lower().split("(", 1)[0].strip()
-    if data_type.strip().lower().startswith("tinyint(1)"):
+    lowered = data_type.strip().lower()
+    if any(marker in lowered for marker in ("[]", "array<", "list<")):
+        return False
+    normalized = lowered.split("(", 1)[0].strip()
+    if lowered.startswith("tinyint(1)"):
         return False
     return normalized.split()[0] in NUMERIC_TYPE_NAMES if normalized else False
 
@@ -160,7 +165,7 @@ class BaseConnector(ABC):
         columns: Sequence[dict],
         *,
         freshness_column: str | None = None,
-        after: datetime | None = None,
+        after: date | datetime | str | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Return aggregate statistics for every named column in ``table``.
 
@@ -180,18 +185,24 @@ class BaseConnector(ABC):
         table: str,
         columns: Sequence[dict],
         freshness_column: str,
-        after: datetime,
+        after: date | datetime | str,
     ) -> IncrementStats:
         """Profile new rows in one query without returning values from rows."""
         quoted_freshness_column = self._quote_column(freshness_column)
+        freshness_type = next(
+            (column.get("type") for column in columns if column["name"] == freshness_column),
+            None,
+        )
+        quoted_freshness_column = quoted_freshness_column.replace("%", "%%")
         aggregates = [
             f"COUNT(*) AS {INCREMENT_ROW_COUNT}",
-            f"{self._latest_value(quoted_freshness_column)} AS {INCREMENT_WATERMARK}",
+            f"{self._latest_watermark_value(quoted_freshness_column, freshness_type)} "
+            f"AS {INCREMENT_WATERMARK}",
         ]
         aliases: list[tuple[str, str, str | None]] = []
         for index, column in enumerate(columns):
             name = column["name"]
-            quoted_column = self._quote_column(name)
+            quoted_column = self._quote_column(name).replace("%", "%%")
             null_alias = INCREMENT_NULL_COUNT_ALIAS.format(index)
             aggregates.append(f"COUNT(*) - COUNT({quoted_column}) AS {null_alias}")
             mean_alias = None
@@ -200,13 +211,11 @@ class BaseConnector(ABC):
                 aggregates.append(f"AVG({quoted_column}) AS {mean_alias}")
             aliases.append((name, null_alias, mean_alias))
 
+        placeholder = self._watermark_placeholder(freshness_type)
+        quoted_table = self._quote_listed_table(table).replace("%", "%%")
         sql = (
-            f"SELECT {', '.join(aggregates)} FROM {self._quote_listed_table(table)} "
-            f"WHERE {quoted_freshness_column} > {self._parameter_placeholder()}"
-        )
-        freshness_type = next(
-            (column.get("type") for column in columns if column["name"] == freshness_column),
-            None,
+            f"SELECT {', '.join(aggregates)} FROM {quoted_table} "
+            f"WHERE {quoted_freshness_column} > {placeholder}"
         )
         row = self._fetch_one(
             sql,
@@ -227,15 +236,40 @@ class BaseConnector(ABC):
         )
 
     def _increment_watermark_parameter(
-        self, watermark: datetime, data_type: object
-    ) -> date | datetime:
+        self, watermark: date | datetime | str, data_type: object
+    ) -> date | datetime | str:
         """Match the bound value type to a column while preserving UTC meaning."""
+        if isinstance(watermark, str):
+            return watermark
         normalized = str(data_type or "").strip().lower()
         if normalized == "date":
+            if isinstance(watermark, date) and not isinstance(watermark, datetime):
+                return watermark
             return watermark.date()
         if _has_time_zone(normalized):
             return watermark
         return watermark.replace(tzinfo=None)
+
+    def _latest_watermark_value(self, quoted_column: str, data_type: object) -> str:
+        """Preserve timestamp digits drivers cannot represent in ``datetime``."""
+        expression = f"MAX({quoted_column})"
+        if _has_submicrosecond_precision(data_type):
+            return f"CAST({expression} AS VARCHAR)"
+        return self._latest_value(quoted_column)
+
+    def _watermark_placeholder(self, data_type: object) -> str:
+        """Return a comparison placeholder compatible with the native column type."""
+        placeholder = self._parameter_placeholder()
+        normalized = str(data_type or "").strip().upper()
+        if normalized == "TIMESTAMP_NS":
+            return f"CAST({placeholder} AS TIMESTAMP_NS)"
+        precision = re.fullmatch(
+            r"(TIMESTAMP(?:_(?:NTZ|LTZ|TZ))?)\s*\(\s*(\d+)\s*\)",
+            normalized,
+        )
+        if precision and int(precision.group(2)) > 6:
+            return f"CAST({placeholder} AS {precision.group(1)}({precision.group(2)}))"
+        return placeholder
 
     def _parameter_placeholder(self) -> str:
         """Placeholder for one bound freshness value in this connector's SQL."""
@@ -256,14 +290,17 @@ class BaseConnector(ABC):
     # freshness reads a load-time column first (#139).
     METADATA_IS_LAST_WRITE = True
 
-    def get_latest_timestamp(self, table: str, column: str) -> Any:
+    def get_latest_timestamp(
+        self, table: str, column: str, data_type: object = None
+    ) -> Any:
         """Return ``MAX(column)`` of ``table`` as the driver returns it, in one query.
 
         Freshness reads it from a load-time column such as ``updated_at`` when
         the warehouse has no usable last-modified time (#87).
         """
         row = self._fetch_one(
-            f"SELECT {self._latest_value(self._quote_column(column))} AS {_LATEST_ALIAS} "
+            f"SELECT {self._latest_watermark_value(self._quote_column(column), data_type)} "
+            f"AS {_LATEST_ALIAS} "
             f"FROM {self._quote_listed_table(table)}"
         )
         return row[_LATEST_ALIAS]
@@ -397,3 +434,11 @@ def _has_time_zone(data_type: str) -> bool:
         or data_type.endswith("_ltz")
         or data_type.endswith("_tz")
     )
+
+
+def _has_submicrosecond_precision(data_type: object) -> bool:
+    normalized = str(data_type or "").strip().lower()
+    if "timestamp_ns" in normalized:
+        return True
+    precision = re.search(r"\((\d+)\)", normalized)
+    return precision is not None and int(precision.group(1)) > 6
