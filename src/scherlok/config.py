@@ -32,6 +32,11 @@ UNLOCKED_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
 # every table the connection lists.
 TABLES_SETTING = "tables"
 
+# Default theme for `scherlok dashboard` (#17); auto follows the OS colour scheme.
+THEME_SETTING = "theme"
+DEFAULT_THEME = "auto"
+VALID_THEMES = frozenset({DEFAULT_THEME, "dark", "light"})
+
 # config.json can hold a connection string with a password, so Scherlok's files
 # are owner-only rather than inheriting the umask (often world-readable).
 PRIVATE_DIR_MODE = 0o700
@@ -44,7 +49,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "freshness_tolerance_hours": 24,
     "slack_webhook_url": None,
     "store": None,
-    "theme": "auto",
+    THEME_SETTING: DEFAULT_THEME,
     BASELINE_LOCKED_SETTING: False,
     TABLES_SETTING: None,
 }
@@ -128,3 +133,21 @@ class ScherlokConfig:
             env_value is not None and env_value.strip().lower() not in UNLOCKED_ENV_VALUES
         )
         return env_locked or bool(self.settings.get(BASELINE_LOCKED_SETTING))
+
+    def dashboard_theme(self) -> str:
+        """Return the saved default theme for `scherlok dashboard` (#17).
+
+        Falls back to `auto` when absent or null. Raises ValueError when
+        `config.json` holds a bad type or unknown theme name.
+        """
+        value = self.settings.get(THEME_SETTING)
+        if value is None:
+            return DEFAULT_THEME
+        if not isinstance(value, str) or value not in VALID_THEMES:
+            choices = ", ".join(sorted(VALID_THEMES))
+            raise ValueError(
+                f"Invalid theme {value!r} in {CONFIG_FILE.name}: "
+                f"must be one of {choices}.\n"
+                "Run `scherlok config --theme <theme>` to fix it."
+            )
+        return value

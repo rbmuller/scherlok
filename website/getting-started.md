@@ -122,6 +122,7 @@ The container defaults to UTC unless its local timezone has been configured.
 |---|---|---|
 | Connection string | `~/.scherlok/config.json` | `SCHERLOK_CONNECTION` |
 | Tables to monitor (`connect --table`) | `~/.scherlok/config.json` | `--table` on each command |
+| Dashboard theme (`config --theme`) | `~/.scherlok/config.json` | `--theme` on `dashboard` |
 | Profiles and anomaly history | `~/.scherlok/profiles.db` (SQLite) | `scherlok config --store s3://...` or `SCHERLOK_STORE` |
 
 Remote stores (`s3://`, `gs://`, `az://`) let CI runners and teammates share one baseline; the file is synced down before a run and back up after it.
@@ -164,6 +165,7 @@ scherlok accept --table T --reason "..."   Make the current state the baseline
 scherlok report [--output json]    Detailed profile summary
 scherlok dashboard --out report.html   Self-contained HTML report
 scherlok config                    Current settings
+scherlok config --theme auto|dark|light  Default dashboard theme
 ```
 
 Add `--verbose` for timings or `--quiet` to print only anomalies.

@@ -10,7 +10,14 @@ from unittest.mock import patch
 import pytest
 
 from scherlok import config as config_module
-from scherlok.config import DEFAULT_SETTINGS, ScherlokConfig, make_private_dir
+from scherlok.config import (
+    DEFAULT_SETTINGS,
+    DEFAULT_THEME,
+    THEME_SETTING,
+    VALID_THEMES,
+    ScherlokConfig,
+    make_private_dir,
+)
 from scherlok.store.sqlite import ProfileStore
 
 SECRET_CONNECTION = "postgres://user:secret@localhost/db"
@@ -135,3 +142,32 @@ class TestScherlokConfig:
         assert "freshness_tolerance_hours" in DEFAULT_SETTINGS
         assert "slack_webhook_url" in DEFAULT_SETTINGS
         assert "store" in DEFAULT_SETTINGS
+        assert DEFAULT_SETTINGS[THEME_SETTING] == DEFAULT_THEME
+        assert VALID_THEMES == {"auto", "dark", "light"}
+
+    @pytest.mark.parametrize(
+        ("settings", "expected"),
+        [
+            ({}, DEFAULT_THEME),
+            ({THEME_SETTING: None}, DEFAULT_THEME),
+            ({THEME_SETTING: "auto"}, "auto"),
+            ({THEME_SETTING: "dark"}, "dark"),
+            ({THEME_SETTING: "light"}, "light"),
+        ],
+    )
+    def test_dashboard_theme_valid_or_default(self, settings, expected):
+        cfg = ScherlokConfig(settings=settings)
+        assert cfg.dashboard_theme() == expected
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        ["pink", "", "Dark", "[red]pink[/red]", 123, True, ["dark"], {"mode": "dark"}],
+    )
+    def test_dashboard_theme_rejects_invalid_or_bad_type(self, bad_value):
+        cfg = ScherlokConfig(settings={THEME_SETTING: bad_value})
+        with pytest.raises(ValueError) as exc_info:
+            cfg.dashboard_theme()
+        message = str(exc_info.value)
+        assert "config.json" in message
+        assert "scherlok config --theme" in message
+        assert repr(bad_value) in message

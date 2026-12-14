@@ -40,27 +40,105 @@ def test_nothing_configured():
     }
 
 
-@pytest.mark.parametrize("theme", ["auto", "dark", "light"])
-def test_theme_round_trip(theme):
-    result = runner.invoke(app, ["config", "--theme", theme])
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("auto", "auto"), ("dark", "dark"), ("light", "light"), ("Dark", "dark")],
+)
+def test_theme_round_trip(raw, expected):
+    result = runner.invoke(app, ["config", "--theme", raw])
     assert result.exit_code == 0, result.output
-    assert json.loads(config.CONFIG_FILE.read_text())["settings"]["theme"] == theme
-    assert _config_json()["theme"] == theme
+    assert f"Dashboard theme set to: {expected}" in result.output
+    assert json.loads(config.CONFIG_FILE.read_text())["settings"]["theme"] == expected
+    assert _config_json()["theme"] == expected
     summary = runner.invoke(app, ["config"])
     assert summary.exit_code == 0, summary.output
-    assert f"Dashboard theme: {theme}" in summary.output
+    assert f"Dashboard theme: {expected}" in summary.output
 
 
-@pytest.mark.parametrize("args", [["--theme", "pink"], ["--theme", "auto", "--output", "json"]])
+def test_saved_null_theme_defaults_to_auto():
+    config.SCHERLOK_DIR.mkdir()
+    config.CONFIG_FILE.write_text(json.dumps({"settings": {"theme": None}}))
+    assert _config_json()["theme"] == "auto"
+    summary = runner.invoke(app, ["config"])
+    assert summary.exit_code == 0, summary.output
+    assert "Dashboard theme: auto" in summary.output
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--theme", "pink"],
+        ["--theme", "pink", "--store", "s3://new-bucket/profiles.db"],
+        ["--store", "s3://new-bucket/profiles.db", "--theme", "pink"],
+        ["--theme", "pink", "--no-baseline-locked"],
+        ["--theme", "auto", "--output", "json"],
+    ],
+)
 def test_rejected_theme_change_preserves_settings(args):
-    result = runner.invoke(app, ["config", "--theme", "dark", "--baseline-locked"])
+    result = runner.invoke(
+        app,
+        [
+            "config",
+            "--theme",
+            "dark",
+            "--store",
+            "s3://old-bucket/profiles.db",
+            "--baseline-locked",
+        ],
+    )
     assert result.exit_code == 0, result.output
     saved = config.CONFIG_FILE.read_bytes()
-    assert runner.invoke(app, ["config", *args]).exit_code == 1
+    rejected = runner.invoke(app, ["config", *args])
+    assert rejected.exit_code == 1
+    if "pink" in args:
+        assert "pink" in rejected.output
     assert config.CONFIG_FILE.read_bytes() == saved
     summary = _config_json()
     assert summary["theme"] == "dark"
+    assert summary["store"] == "s3://old-bucket/profiles.db"
     assert summary["baseline_locked"] is True
+
+
+def test_rejected_theme_with_store_does_not_create_config_file():
+    result = runner.invoke(
+        app, ["config", "--store", "s3://new-bucket/profiles.db", "--theme", "pink"]
+    )
+    assert result.exit_code == 1
+    assert "pink" in result.output
+    assert not config.CONFIG_FILE.exists()
+
+
+@pytest.mark.parametrize("bad_theme", ["[bold red]pink[/bold red]", "[/red]pink"])
+def test_config_theme_escapes_rich_markup(bad_theme):
+    result = runner.invoke(app, ["config", "--theme", bad_theme])
+    assert result.exit_code == 1
+    assert bad_theme in result.output
+    assert not config.CONFIG_FILE.exists()
+
+
+@pytest.mark.parametrize(
+    "saved_theme",
+    ["pink", 123, True, ["dark"], "[bold]pink[/bold]", "[/red]pink"],
+)
+def test_invalid_saved_theme_errors_in_text_and_json_and_can_be_repaired(saved_theme):
+    config.SCHERLOK_DIR.mkdir()
+    config.CONFIG_FILE.write_text(json.dumps({"settings": {"theme": saved_theme}}))
+
+    text_res = runner.invoke(app, ["config"])
+    assert text_res.exit_code == 1
+    assert "config.json" in text_res.output
+    assert "scherlok config --theme" in text_res.output
+    assert repr(saved_theme) in text_res.output
+
+    json_res = runner.invoke(app, ["config", "--output", "json"])
+    assert json_res.exit_code == 1
+    assert "config.json" in json_res.output
+    assert "scherlok config --theme" in json_res.output
+    assert repr(saved_theme) in json_res.output
+
+    repaired = runner.invoke(app, ["config", "--theme", "light"])
+    assert repaired.exit_code == 0, repaired.output
+    assert _config_json()["theme"] == "light"
 
 
 def test_a_saved_connection():

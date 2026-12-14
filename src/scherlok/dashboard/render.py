@@ -7,6 +7,7 @@ from pathlib import Path
 
 import jinja2
 
+from scherlok.config import DEFAULT_THEME, VALID_THEMES
 from scherlok.dashboard.assembler import _humanize_iso, assemble_view
 from scherlok.store.sqlite import ProfileStore
 
@@ -19,13 +20,11 @@ STYLES_PATH = MODULE_DIR / "styles.css"
 LOGO_PATH = MODULE_DIR / "scherlok-icon.svg"
 LOGO_MEDIA_TYPE = "image/svg+xml"
 
-VALID_THEMES = {"auto", "dark", "light"}
-
 
 def render_dashboard(
     store: ProfileStore,
     days: int = 14,
-    theme: str = "auto",
+    theme: str = DEFAULT_THEME,
     project_name: str = "scherlok",
     connection_string: str = "",
     dbt_context: dict | None = None,

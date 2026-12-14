@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Default dashboard theme** — `scherlok config --theme auto|dark|light` saves the default theme for `scherlok dashboard` in `~/.scherlok/config.json` (`auto` by default), shown in `scherlok config` and under `theme` in `scherlok config --output json`. `scherlok dashboard --theme` overrides the saved theme for one run without changing config. ([#17](https://github.com/rbmuller/scherlok/issues/17))
+
 ### Changed
 - **Table-level column profiling** — distribution profiles keep the same aggregate values, but DuckDB and BigQuery now collect up to 50 columns per query; the row count is reused from the table's volume profile. Other connectors use the compatible per-column fallback until their batched implementations land. ([#164](https://github.com/rbmuller/scherlok/issues/164))
 - **Severity in `scherlok status`** — the Last Anomaly cell now shows the severity alongside each table's latest anomaly. Closes #102.
