@@ -137,17 +137,20 @@ class ScherlokConfig:
     def dashboard_theme(self) -> str:
         """Return the saved default theme for `scherlok dashboard` (#17).
 
-        Falls back to `auto` when absent or null. Raises ValueError when
+        Falls back to `auto` when absent or null, and normalizes surrounding
+        whitespace and letter case like `--theme`. Raises ValueError when
         `config.json` holds a bad type or unknown theme name.
         """
         value = self.settings.get(THEME_SETTING)
         if value is None:
             return DEFAULT_THEME
-        if not isinstance(value, str) or value not in VALID_THEMES:
-            choices = ", ".join(sorted(VALID_THEMES))
-            raise ValueError(
-                f"Invalid theme {value!r} in {CONFIG_FILE.name}: "
-                f"must be one of {choices}.\n"
-                "Run `scherlok config --theme <theme>` to fix it."
-            )
-        return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in VALID_THEMES:
+                return normalized
+        choices = ", ".join(sorted(VALID_THEMES))
+        raise ValueError(
+            f"Invalid theme {value!r} in {CONFIG_FILE.name}: "
+            f"must be one of {choices}.\n"
+            "Run `scherlok config --theme <theme>` to fix it."
+        )

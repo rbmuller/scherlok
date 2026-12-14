@@ -153,6 +153,9 @@ class TestScherlokConfig:
             ({THEME_SETTING: "auto"}, "auto"),
             ({THEME_SETTING: "dark"}, "dark"),
             ({THEME_SETTING: "light"}, "light"),
+            ({THEME_SETTING: "Dark"}, "dark"),
+            ({THEME_SETTING: " LIGHT "}, "light"),
+            ({THEME_SETTING: "AUTO"}, "auto"),
         ],
     )
     def test_dashboard_theme_valid_or_default(self, settings, expected):
@@ -161,7 +164,7 @@ class TestScherlokConfig:
 
     @pytest.mark.parametrize(
         "bad_value",
-        ["pink", "", "Dark", "[red]pink[/red]", 123, True, ["dark"], {"mode": "dark"}],
+        ["pink", "", "   ", "[red]pink[/red]", 123, True, False, ["dark"], {"mode": "dark"}],
     )
     def test_dashboard_theme_rejects_invalid_or_bad_type(self, bad_value):
         cfg = ScherlokConfig(settings={THEME_SETTING: bad_value})

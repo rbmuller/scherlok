@@ -49,6 +49,9 @@ def test_dashboard_writes_file(tmp_path: Path, monkeypatch):
         ({"store": None}, [], "auto"),
         ({"theme": None}, [], "auto"),
         ({"theme": "dark"}, [], "dark"),
+        ({"theme": "Dark"}, [], "dark"),
+        ({"theme": " LIGHT "}, [], "light"),
+        ({"theme": "AUTO"}, [], "auto"),
         ({"theme": "dark"}, ["--theme", "light"], "light"),
         ({"theme": "dark"}, ["--theme", "auto"], "auto"),
         ({"theme": "dark"}, ["--theme", "Light"], "light"),
@@ -79,7 +82,17 @@ def test_dashboard_invalid_theme_escapes_rich_markup(tmp_path: Path, bad_theme: 
 
 @pytest.mark.parametrize(
     "saved_theme",
-    ["pink", 123, True, ["dark"], "[bold]pink[/bold]", "[/red]pink"],
+    [
+        "pink",
+        "",
+        123,
+        True,
+        False,
+        ["dark"],
+        {"mode": "dark"},
+        "[bold]pink[/bold]",
+        "[/red]pink",
+    ],
 )
 def test_dashboard_invalid_saved_theme_errors(tmp_path: Path, saved_theme):
     config.SCHERLOK_DIR.mkdir()

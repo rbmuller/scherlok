@@ -403,15 +403,9 @@ def config(
         if changing_settings:
             out_error("[red]--output json only shows the settings; it can't change them.[/red]")
             raise typer.Exit(code=1)
-        try:
-            summary = _config_summary(cfg)
-        except ValueError as exc:
-            out_error(f"[red]{rich_escape(str(exc))}[/red]")
-            raise typer.Exit(code=1) from exc
-        print(json.dumps(summary))
+        print(json.dumps(_config_summary(cfg)))
         return
     if not changing_settings:
-        saved_theme = _dashboard_theme_or_exit(cfg)
         current = cfg.settings.get("store") or "local (~/.scherlok/)"
         console.print(f"Current store: [cyan]{current}[/cyan]")
         locked = "yes" if cfg.baseline_locked() else "no"
@@ -419,7 +413,12 @@ def config(
         saved = cfg.saved_tables()
         monitored = ", ".join(rich_escape(t) for t in saved) if saved else "every table"
         console.print(f"Tables: [cyan]{monitored}[/cyan]")
-        console.print(f"Dashboard theme: [cyan]{rich_escape(saved_theme)}[/cyan]")
+        try:
+            saved_theme = cfg.dashboard_theme()
+        except ValueError as exc:
+            console.print(f"Dashboard theme: [yellow]{rich_escape(str(exc))}[/yellow]")
+        else:
+            console.print(f"Dashboard theme: [cyan]{rich_escape(saved_theme)}[/cyan]")
         return
 
     normalized_theme = _theme_or_exit(theme) if theme is not None else None
@@ -452,13 +451,17 @@ def _config_summary(cfg: ScherlokConfig) -> dict:
     """`config --output json`: what is set up, never the connection string itself."""
     source = cfg.connection_source()
     store = cfg.get_store()
+    try:
+        theme: object = cfg.dashboard_theme()
+    except ValueError:
+        theme = cfg.settings.get(THEME_SETTING)
     return {
         "connection_configured": source is not None,
         "connection_source": source,
         "store": redact_connection(store) if store else None,
         BASELINE_LOCKED_SETTING: cfg.baseline_locked(),
         TABLES_SETTING: cfg.saved_tables(),
-        THEME_SETTING: cfg.dashboard_theme(),
+        THEME_SETTING: theme,
     }
 
 
