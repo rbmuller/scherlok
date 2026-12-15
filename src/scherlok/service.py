@@ -24,6 +24,8 @@ from scherlok.connectors.base import (
     STAT_NULL_COUNT,
     BaseConnector,
     IncrementStats,
+    _has_submicrosecond_precision,
+    _increment_column_type,
 )
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT, adaptive_baseline
@@ -517,25 +519,9 @@ def _normalize_increment_watermark(
     return _as_utc_datetime(value)
 
 
-def _has_submicrosecond_precision(data_type: object) -> bool:
-    normalized = str(data_type or "").strip().lower()
-    if "timestamp_ns" in normalized:
-        return True
-    match = re.search(r"\((\d+)\)", normalized)
-    return match is not None and int(match.group(1)) > 6
-
-
 def _column_type(columns: list[dict], name: str) -> object:
     column = next((column for column in columns if column.get("name") == name), {})
-    data_type = column.get("type")
-    precision = column.get("datetime_precision")
-    if (
-        isinstance(data_type, str)
-        and data_type.strip().lower().startswith("timestamp")
-        and precision is not None
-    ):
-        return f"{data_type}({int(precision)})"
-    return data_type
+    return _increment_column_type(column)
 
 
 def _error_summary(error: Exception) -> str:
@@ -570,7 +556,7 @@ def _increment_profile(stats: IncrementStats, freshness_column: str) -> dict:
         "columns": {
             name: {
                 STAT_NULL_COUNT: values[STAT_NULL_COUNT],
-                "null_rate": round(values[STAT_NULL_COUNT] / stats.row_count, 4),
+                METRIC_NULL_RATE: round(values[STAT_NULL_COUNT] / stats.row_count, 4),
                 STAT_MEAN: values[STAT_MEAN],
             }
             for name, values in stats.columns.items()
@@ -657,7 +643,7 @@ def _increment_anomalies(
         elif original_metric == METRIC_NULL_RATE:
             metric = METRIC_INCREMENT_NULL_RATE
             history_for_metric = column_histories.get(anomaly.get(COLUMN), [])
-            history_key = "null_rate"
+            history_key = METRIC_NULL_RATE
             hint = (
                 "The NULL rate among recently updated rows changed; check updates to this field."
                 if update_timestamp

@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from scherlok.connectors.base import (
+    DATETIME_PRECISION,
     TABLE_NAME_SEPARATOR,
     BaseConnector,
     RelationNamespace,
@@ -226,8 +227,8 @@ class SnowflakeConnector(BaseConnector):
                 "type": r["data_type"],
                 "nullable": r["is_nullable"] == "YES",
                 **(
-                    {"datetime_precision": int(r["datetime_precision"])}
-                    if r.get("datetime_precision") is not None
+                    {DATETIME_PRECISION: int(r[DATETIME_PRECISION])}
+                    if r.get(DATETIME_PRECISION) is not None
                     and str(r["data_type"]).upper().startswith("TIMESTAMP")
                     else {}
                 ),
@@ -240,7 +241,7 @@ class SnowflakeConnector(BaseConnector):
             return super()._latest_watermark_value(quoted_column, data_type)
         format_model = "YYYY-MM-DD HH24:MI:SS.FF9"
         if _has_time_zone(str(data_type or "")):
-            format_model += " TZH:TZM"
+            format_model += "TZH:TZM"
         return f"TO_VARCHAR(MAX({quoted_column}), '{format_model}')"
 
     def get_column_stats(self, table: str, column: str) -> dict:

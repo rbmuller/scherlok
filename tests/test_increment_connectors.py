@@ -364,7 +364,7 @@ def test_snowflake_increment_query_formats_timezone_watermark_explicitly():
         captured.update(sql=sql, parameters=parameters)
         return {
             "increment_row_count": 1,
-            "increment_watermark": "2026-12-10 12:00:00.123456790 +00:00",
+            "increment_watermark": "2026-12-10 12:00:00.123456790+00:00",
             "increment_null_count_0": 0,
         }
 
@@ -373,11 +373,11 @@ def test_snowflake_increment_query_formats_timezone_watermark_explicitly():
         "events",
         [{"name": "loaded_at", "type": "TIMESTAMP_TZ", "datetime_precision": 9}],
         freshness_column="loaded_at",
-        after="2026-12-10 12:00:00.123456789 +00:00",
+        after="2026-12-10 12:00:00.123456789+00:00",
     )
 
     assert (
-        'TO_VARCHAR(MAX("LOADED_AT"), \'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM\') '
+        'TO_VARCHAR(MAX("LOADED_AT"), \'YYYY-MM-DD HH24:MI:SS.FF9TZH:TZM\') '
         "AS increment_watermark"
     ) in captured["sql"]
     assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_TZ(9))' in captured["sql"]

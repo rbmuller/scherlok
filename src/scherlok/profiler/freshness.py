@@ -15,6 +15,7 @@ FRESHNESS_COLUMN = "freshness_column"
 SOURCE_METADATA = "metadata"
 SOURCE_COLUMN = "column"
 _SUBMICROSECOND_FRACTION = re.compile(r"(\.\d{6})\d+")
+_SPACE_BEFORE_OFFSET = re.compile(r" (?=[+-]\d{2}:\d{2}$)")
 
 # Load and update timestamps, most telling first (#87). No other column is
 # read: the age saved for a column gives its latest value away, and a name
@@ -184,6 +185,7 @@ def _as_utc_datetime(value: object) -> datetime | None:
         # Python 3.10 accepts at most six fractional digits. Keep those for
         # age checks; increment cursors retain their original higher precision.
         value = _SUBMICROSECOND_FRACTION.sub(r"\1", value, count=1)
+        value = _SPACE_BEFORE_OFFSET.sub("", value, count=1)
         try:
             moment = datetime.fromisoformat(value)
         except ValueError:

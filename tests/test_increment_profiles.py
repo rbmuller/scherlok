@@ -69,6 +69,18 @@ def test_increment_watermark_rejects_future_values_and_keeps_native_precision():
     assert _normalize_increment_watermark(nanosecond_value, "TIMESTAMP_TZ(9)") == nanosecond_value
 
 
+@pytest.mark.parametrize("offset", ["+00:00", "-05:30"])
+def test_zoned_nanosecond_watermark_keeps_precision_and_accepts_legacy_spacing(offset):
+    cursor = f"2026-12-10 12:00:00.123456789{offset}"
+    legacy_cursor = f"2026-12-10 12:00:00.123456789 {offset}"
+
+    assert _valid_increment_watermark(cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)") == cursor
+    assert (
+        _valid_increment_watermark(legacy_cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)")
+        == legacy_cursor
+    )
+
+
 @requires_duckdb
 def test_profile_and_detect_seeds_nanosecond_increment_watermark(tmp_path):
     import duckdb

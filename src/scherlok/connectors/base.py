@@ -16,6 +16,7 @@ DUPLICATE_ROWS = "duplicate_rows"
 KEY_STATS = (ROW_COUNT, NULL_KEYS, DISTINCT_KEYS, DUPLICATE_KEYS, DUPLICATE_ROWS)
 
 TABLE_NAME_SEPARATOR = "."
+DATETIME_PRECISION = "datetime_precision"
 _DOUBLE_QUOTE = '"'
 
 # Keys and query aliases shared by the column-statistics connectors.
@@ -448,7 +449,7 @@ def _has_time_zone(data_type: str) -> bool:
 def _increment_column_type(column: dict) -> object:
     """Include timestamp precision for increment SQL without changing schema types."""
     data_type = column.get("type")
-    precision = column.get("datetime_precision")
+    precision = column.get(DATETIME_PRECISION)
     if (
         isinstance(data_type, str)
         and data_type.strip().lower().startswith("timestamp")

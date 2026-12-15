@@ -111,8 +111,8 @@ class TestSnowflakeConnector:
         ("data_type", "format_model"),
         [
             ("TIMESTAMP_NTZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9"),
-            ("TIMESTAMP_TZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM"),
-            ("TIMESTAMP_LTZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM"),
+            ("TIMESTAMP_TZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9TZH:TZM"),
+            ("TIMESTAMP_LTZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9TZH:TZM"),
         ],
     )
     def test_get_latest_timestamp_uses_explicit_nanosecond_format(self, data_type, format_model):
