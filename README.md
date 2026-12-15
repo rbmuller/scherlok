@@ -475,10 +475,11 @@ scherlok dbt-run-and-watch [--build] [--output json]  Run dbt + profile in one s
 scherlok status [--output json] Quick health dashboard
 scherlok history [--days N] [--runs | --approvals] [--output json]  Past anomalies, every run, or every approval
 scherlok report [--output json] Detailed profile summary
-scherlok dashboard [--out .html] Generate self-contained HTML report
+scherlok dashboard [--out .html] [--theme auto|dark|light]  Generate self-contained HTML report
 scherlok config --store <url>   Set remote storage
+scherlok config --theme auto|dark|light  Set the default dashboard theme
 scherlok config --baseline-locked  Only `accept` writes baselines (--no-baseline-locked to undo)
-scherlok config --output json   Is a connection configured (never printed), the store, the lock
+scherlok config --output json   Is a connection configured (never printed), the store, the lock, the theme
 scherlok demo [--keep] [--output json]  Self-contained demo on a sample DuckDB (no database needed)
 scherlok version                Show version
 ```
