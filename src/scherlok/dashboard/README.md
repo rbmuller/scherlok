@@ -18,8 +18,14 @@ The output is a self-contained HTML file (~28 KB): no external CSS, no fonts to 
 |---|---|---|
 | `--out` / `-o` | `scherlok-report.html` | Output path |
 | `--days` / `-d` | `14` | History window for the "Recent anomalies" section |
-| `--theme` | `auto` | `auto` (follows OS), `dark`, or `light` |
+| `--theme` | saved theme (`auto`) | Override the saved theme: `auto` (follows OS), `dark`, or `light` |
 | `--project-name` | derived | Override the header label |
+
+To set a default theme for every run without passing `--theme` each time:
+
+```bash
+scherlok config --theme dark
+```
 
 ## What the report shows
 

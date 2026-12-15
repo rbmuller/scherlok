@@ -47,6 +47,8 @@ from scherlok.config import (
     BASELINE_LOCKED_SETTING,
     ENV_BASELINE_LOCKED,
     TABLES_SETTING,
+    THEME_SETTING,
+    VALID_THEMES,
     ScherlokConfig,
 )
 from scherlok.connectors import get_connector
@@ -231,6 +233,28 @@ def _ignore_or_exit(ignore: list[str] | None) -> list[str]:
         raise typer.Exit(code=1) from exc
 
 
+def _theme_or_exit(theme: str) -> str:
+    """Normalize --theme, or exit 1 before any work."""
+    normalized = theme.strip().lower()
+    if normalized not in VALID_THEMES:
+        choices = ", ".join(sorted(VALID_THEMES))
+        out_error(
+            f"[red]Invalid --theme value '{rich_escape(theme)}': "
+            f"theme must be one of {choices}.[/red]"
+        )
+        raise typer.Exit(code=1)
+    return normalized
+
+
+def _dashboard_theme_or_exit(cfg: ScherlokConfig) -> str:
+    """Read the saved dashboard theme, or exit 1 with a Rich-escaped error."""
+    try:
+        return cfg.dashboard_theme()
+    except ValueError as exc:
+        out_error(f"[red]{rich_escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+
+
 def _tables_or_exit(connector: object, requested: list[str] | None = None) -> list[str]:
     """The tables a run covers: `requested`, else the saved ones, else every table.
 
@@ -335,6 +359,9 @@ def connect(
 
 @app.command()
 def config(
+    theme: str | None = typer.Option(
+        None, "--theme", help="Default dashboard theme: auto (follows OS), dark, or light."
+    ),
     store: str = typer.Option(
         None, "--store", help="Remote store URL (s3://, gs://, az://)"
     ),
@@ -361,6 +388,7 @@ def config(
         scherlok config --store gs://my-bucket/scherlok/profiles.db
         scherlok config --store az://my-container/scherlok/profiles.db
         scherlok config --baseline-locked
+        scherlok config --theme dark
         scherlok config --output json
     """
     output_lower = output.lower()
@@ -370,13 +398,14 @@ def config(
         )
         raise typer.Exit(code=1)
     cfg = ScherlokConfig.load()
+    changing_settings = store is not None or baseline_locked is not None or theme is not None
     if output_lower == OUTPUT_JSON:
-        if store is not None or baseline_locked is not None:
+        if changing_settings:
             out_error("[red]--output json only shows the settings; it can't change them.[/red]")
             raise typer.Exit(code=1)
         print(json.dumps(_config_summary(cfg)))
         return
-    if store is None and baseline_locked is None:
+    if not changing_settings:
         current = cfg.settings.get("store") or "local (~/.scherlok/)"
         console.print(f"Current store: [cyan]{current}[/cyan]")
         locked = "yes" if cfg.baseline_locked() else "no"
@@ -384,13 +413,26 @@ def config(
         saved = cfg.saved_tables()
         monitored = ", ".join(rich_escape(t) for t in saved) if saved else "every table"
         console.print(f"Tables: [cyan]{monitored}[/cyan]")
+        try:
+            saved_theme = cfg.dashboard_theme()
+        except ValueError as exc:
+            console.print(f"Dashboard theme: [yellow]{rich_escape(str(exc))}[/yellow]")
+        else:
+            console.print(f"Dashboard theme: [cyan]{rich_escape(saved_theme)}[/cyan]")
         return
 
+    normalized_theme = _theme_or_exit(theme) if theme is not None else None
+    if normalized_theme is not None:
+        cfg.settings[THEME_SETTING] = normalized_theme
     if store is not None:
         cfg.settings["store"] = store
     if baseline_locked is not None:
         cfg.settings[BASELINE_LOCKED_SETTING] = baseline_locked
     cfg.save()
+    if normalized_theme is not None:
+        console.print(
+            f"[green]Dashboard theme set to:[/green] {rich_escape(normalized_theme)}"
+        )
     if store is not None:
         console.print(f"[green]Store set to:[/green] {store}")
     if baseline_locked:
@@ -409,12 +451,17 @@ def _config_summary(cfg: ScherlokConfig) -> dict:
     """`config --output json`: what is set up, never the connection string itself."""
     source = cfg.connection_source()
     store = cfg.get_store()
+    try:
+        theme: object = cfg.dashboard_theme()
+    except ValueError:
+        theme = cfg.settings.get(THEME_SETTING)
     return {
         "connection_configured": source is not None,
         "connection_source": source,
         "store": redact_connection(store) if store else None,
         BASELINE_LOCKED_SETTING: cfg.baseline_locked(),
         TABLES_SETTING: cfg.saved_tables(),
+        THEME_SETTING: theme,
     }
 
 
@@ -2112,9 +2159,9 @@ def dashboard(
         14, "--days", "-d",
         help="Anomaly history window (in days).",
     ),
-    theme: str = typer.Option(
-        "auto", "--theme",
-        help="Theme: auto (follows OS), dark, or light.",
+    theme: str | None = typer.Option(
+        None, "--theme",
+        help="Override the saved theme: auto (follows OS), dark, or light.",
     ),
     project_name: str = typer.Option(
         None, "--project-name",
@@ -2133,6 +2180,9 @@ def dashboard(
     from scherlok.dashboard import render_dashboard
 
     cfg = ScherlokConfig.load()
+    selected_theme = (
+        _theme_or_exit(theme) if theme is not None else _dashboard_theme_or_exit(cfg)
+    )
     conn_str = cfg.get_connection_string() or ""
     display_name = project_name or _project_name_from_connection(conn_str)
 
@@ -2143,13 +2193,13 @@ def dashboard(
             html = render_dashboard(
                 store,
                 days=days,
-                theme=theme,
+                theme=selected_theme,
                 project_name=display_name,
                 connection_string=conn_str,
                 tables=cfg.saved_tables(),
             )
         except ValueError as exc:
-            console.print(f"[red]{exc}[/red]")
+            out_error(f"[red]{rich_escape(str(exc))}[/red]")
             raise typer.Exit(code=1) from exc
         finally:
             store.close()
