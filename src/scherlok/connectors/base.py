@@ -1,9 +1,10 @@
 """Abstract base connector for database backends."""
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 # Keys of `get_key_stats`. Counts only: a key value is never read back.
@@ -15,6 +16,7 @@ DUPLICATE_ROWS = "duplicate_rows"
 KEY_STATS = (ROW_COUNT, NULL_KEYS, DISTINCT_KEYS, DUPLICATE_KEYS, DUPLICATE_ROWS)
 
 TABLE_NAME_SEPARATOR = "."
+DATETIME_PRECISION = "datetime_precision"
 _DOUBLE_QUOTE = '"'
 
 # Keys and query aliases shared by the column-statistics connectors.
@@ -38,6 +40,17 @@ _UNMATCHED_KEYS = "unmatched_keys"
 _SUM_ALIAS = "sum_{}"
 _LATEST_ALIAS = "latest"
 TABLE_STATS_CHUNK_SIZE = 50
+INCREMENT_ROW_COUNT = "increment_row_count"
+INCREMENT_WATERMARK = "increment_watermark"
+INCREMENT_WATERMARK_PARAMETER_NAME = "increment_after"
+INCREMENT_NULL_COUNT_ALIAS = "increment_null_count_{}"
+INCREMENT_MEAN_ALIAS = "increment_mean_{}"
+NUMERIC_TYPE_NAMES = frozenset({
+    "bigint", "bigserial", "bignum", "bignumeric", "decimal", "double", "float", "float4",
+    "float8", "float64", "hugeint", "int", "int2", "int4", "int8", "int64", "integer",
+    "mediumint", "number", "numeric", "real", "serial", "smallint", "tinyint", "ubigint",
+    "uhugeint", "uinteger", "usmallint", "utinyint",
+})
 
 
 @dataclass(frozen=True)
@@ -49,6 +62,28 @@ class RelationNamespace:
 
 
 UNKNOWN_NAMESPACE = RelationNamespace()
+
+
+@dataclass(frozen=True)
+class IncrementStats:
+    """Aggregate statistics for rows newer than a table's previous watermark."""
+
+    row_count: int
+    columns: dict[str, dict[str, int | float | None]]
+    watermark: date | datetime | str | None
+
+
+def is_numeric_type(data_type: object) -> bool:
+    """Whether warehouse metadata describes a scalar numeric column."""
+    if not isinstance(data_type, str):
+        return False
+    lowered = data_type.strip().lower()
+    if any(marker in lowered for marker in ("[]", "array<", "list<")):
+        return False
+    normalized = lowered.split("(", 1)[0].strip()
+    if lowered.startswith("tinyint(1)"):
+        return False
+    return normalized.split()[0] in NUMERIC_TYPE_NAMES if normalized else False
 
 
 class InvalidTableNameError(ValueError):
@@ -125,14 +160,130 @@ class BaseConnector(ABC):
         """
         ...
 
-    def get_table_stats(self, table: str, columns: Sequence[dict]) -> dict[str, dict]:
+    def get_table_stats(
+        self,
+        table: str,
+        columns: Sequence[dict],
+        *,
+        freshness_column: str | None = None,
+        after: date | datetime | str | None = None,
+    ) -> dict[str, dict] | IncrementStats:
         """Return aggregate statistics for every named column in ``table``.
 
         The default preserves compatibility for connectors without a batched
         implementation. Connectors may override this to run one query per
-        chunk of columns.
+        chunk of columns. With both ``freshness_column`` and ``after``, return
+        one aggregate profile of rows strictly newer than ``after``.
         """
+        if freshness_column is not None or after is not None:
+            if freshness_column is None or after is None:
+                raise ValueError("freshness_column and after must be provided together")
+            return self._get_increment_stats(table, columns, freshness_column, after)
         return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
+
+    def _get_increment_stats(
+        self,
+        table: str,
+        columns: Sequence[dict],
+        freshness_column: str,
+        after: date | datetime | str,
+    ) -> IncrementStats:
+        """Profile new rows in one query without returning values from rows."""
+        quoted_freshness_column = self._quote_column(freshness_column)
+        freshness_column_info = next(
+            (column for column in columns if column["name"] == freshness_column),
+            {},
+        )
+        freshness_type = freshness_column_info.get("type")
+        increment_type = _increment_column_type(freshness_column_info)
+        quoted_freshness_column = self._escape_identifier_percent(quoted_freshness_column)
+        aggregates = [
+            f"COUNT(*) AS {INCREMENT_ROW_COUNT}",
+            f"{self._latest_watermark_value(quoted_freshness_column, increment_type)} "
+            f"AS {INCREMENT_WATERMARK}",
+        ]
+        aliases: list[tuple[str, str, str | None]] = []
+        for index, column in enumerate(columns):
+            name = column["name"]
+            quoted_column = self._escape_identifier_percent(self._quote_column(name))
+            null_alias = INCREMENT_NULL_COUNT_ALIAS.format(index)
+            aggregates.append(f"COUNT(*) - COUNT({quoted_column}) AS {null_alias}")
+            mean_alias = None
+            if is_numeric_type(column.get("type")):
+                mean_alias = INCREMENT_MEAN_ALIAS.format(index)
+                aggregates.append(f"AVG({quoted_column}) AS {mean_alias}")
+            aliases.append((name, null_alias, mean_alias))
+
+        placeholder = self._watermark_placeholder(increment_type)
+        quoted_table = self._escape_identifier_percent(self._quote_listed_table(table))
+        sql = (
+            f"SELECT {', '.join(aggregates)} FROM {quoted_table} "
+            f"WHERE {quoted_freshness_column} > {placeholder}"
+        )
+        row = self._fetch_one(
+            sql,
+            (self._increment_watermark_parameter(after, freshness_type),),
+        )
+        row_count = int(row.get(INCREMENT_ROW_COUNT) or 0)
+        stats: dict[str, dict[str, int | float | None]] = {}
+        for name, null_alias, mean_alias in aliases:
+            raw_mean = row.get(mean_alias) if mean_alias else None
+            stats[name] = {
+                STAT_NULL_COUNT: int(row.get(null_alias) or 0),
+                STAT_MEAN: float(raw_mean) if raw_mean is not None else None,
+            }
+        return IncrementStats(
+            row_count=row_count,
+            columns=stats,
+            watermark=row.get(INCREMENT_WATERMARK),
+        )
+
+    def _increment_watermark_parameter(
+        self, watermark: date | datetime | str, data_type: object
+    ) -> date | datetime | str:
+        """Match the bound value type to a column while preserving UTC meaning."""
+        if isinstance(watermark, str):
+            return watermark
+        normalized = str(data_type or "").strip().lower()
+        if normalized == "date":
+            if isinstance(watermark, date) and not isinstance(watermark, datetime):
+                return watermark
+            return watermark.date()
+        if _has_time_zone(normalized):
+            return watermark
+        return watermark.replace(tzinfo=None)
+
+    def _latest_watermark_value(self, quoted_column: str, data_type: object) -> str:
+        """Preserve timestamp digits drivers cannot represent in ``datetime``."""
+        expression = f"MAX({quoted_column})"
+        if _has_submicrosecond_precision(data_type):
+            return f"CAST({expression} AS VARCHAR)"
+        return self._latest_value(quoted_column)
+
+    def _watermark_placeholder(self, data_type: object) -> str:
+        """Return a comparison placeholder compatible with the native column type."""
+        placeholder = self._parameter_placeholder()
+        normalized = str(data_type or "").strip().upper()
+        if normalized == "TIMESTAMP_NS":
+            return f"CAST({placeholder} AS TIMESTAMP_NS)"
+        precision = re.fullmatch(
+            r"(TIMESTAMP(?:_(?:NTZ|LTZ|TZ))?)\s*\(\s*(\d+)\s*\)",
+            normalized,
+        )
+        if precision and int(precision.group(2)) > 6:
+            return f"CAST({placeholder} AS {precision.group(1)}({precision.group(2)}))"
+        return placeholder
+
+    def _parameter_placeholder(self) -> str:
+        """Placeholder for one bound freshness value in this connector's SQL."""
+        return "%s"
+
+    def _escape_identifier_percent(self, identifier: str) -> str:
+        """Escape percent signs only for drivers that parse percent placeholders."""
+        if self._parameter_placeholder() == "%s":
+            return identifier.replace("%", "%%")
+        return identifier
+
 
     @abstractmethod
     def get_last_modified(self, table: str) -> datetime | None:
@@ -148,14 +299,17 @@ class BaseConnector(ABC):
     # freshness reads a load-time column first (#139).
     METADATA_IS_LAST_WRITE = True
 
-    def get_latest_timestamp(self, table: str, column: str) -> Any:
+    def get_latest_timestamp(
+        self, table: str, column: str, data_type: object = None
+    ) -> Any:
         """Return ``MAX(column)`` of ``table`` as the driver returns it, in one query.
 
         Freshness reads it from a load-time column such as ``updated_at`` when
         the warehouse has no usable last-modified time (#87).
         """
         row = self._fetch_one(
-            f"SELECT {self._latest_value(self._quote_column(column))} AS {_LATEST_ALIAS} "
+            f"SELECT {self._latest_watermark_value(self._quote_column(column), data_type)} "
+            f"AS {_LATEST_ALIAS} "
             f"FROM {self._quote_listed_table(table)}"
         )
         return row[_LATEST_ALIAS]
@@ -184,7 +338,9 @@ class BaseConnector(ABC):
         """Return one identifier quoted in this connector's SQL dialect."""
         raise NotImplementedError(f"{type(self).__name__} does not support reconcile")
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by lower-case column alias."""
         raise NotImplementedError(f"{type(self).__name__} does not support reconcile")
 
@@ -278,3 +434,34 @@ class BaseConnector(ABC):
             ") AS u"
         )
         return int(row[_UNMATCHED_KEYS])
+
+
+def _has_time_zone(data_type: str) -> bool:
+    normalized = re.sub(r"\s*\(\s*\d+\s*\)\s*$", "", data_type.strip().lower())
+    return (
+        "with time zone" in normalized
+        or normalized.endswith("timestamptz")
+        or normalized.endswith("_ltz")
+        or normalized.endswith("_tz")
+    )
+
+
+def _increment_column_type(column: dict) -> object:
+    """Include timestamp precision for increment SQL without changing schema types."""
+    data_type = column.get("type")
+    precision = column.get(DATETIME_PRECISION)
+    if (
+        isinstance(data_type, str)
+        and data_type.strip().lower().startswith("timestamp")
+        and precision is not None
+    ):
+        return f"{data_type}({int(precision)})"
+    return data_type
+
+
+def _has_submicrosecond_precision(data_type: object) -> bool:
+    normalized = str(data_type or "").strip().lower()
+    if "timestamp_ns" in normalized:
+        return True
+    precision = re.search(r"\((\d+)\)", normalized)
+    return precision is not None and int(precision.group(1)) > 6

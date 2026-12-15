@@ -1,0 +1,631 @@
+"""Regression coverage for append-only increment profiles (#155)."""
+
+from __future__ import annotations
+
+import importlib.util
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT
+from scherlok.detector.anomaly_types import (
+    DISTRIBUTION_SHIFT,
+    NULL_RATE_CHANGE,
+    TABLE_EMPTY,
+    VOLUME_DROP,
+)
+from scherlok.detector.fields import METRIC_INCREMENT_ROW_COUNT
+from scherlok.detector.severity import Severity
+from scherlok.profiler.freshness import (
+    FRESHNESS_COLUMN,
+    FRESHNESS_SOURCE,
+    LAST_MODIFIED,
+    SOURCE_METADATA,
+    increment_column,
+)
+from scherlok.service import (
+    CHECK_VOLUME,
+    INCREMENT_WATERMARK_PROFILE_PREFIX,
+    TableReading,
+    _increment_anomalies,
+    _normalize_increment_watermark,
+    _valid_increment_watermark,
+    inspect_table,
+    profile_and_detect,
+    save_reading,
+    verify_tables,
+)
+from scherlok.store.sqlite import ProfileStore
+
+requires_duckdb = pytest.mark.skipif(
+    importlib.util.find_spec("duckdb") is None, reason="duckdb not installed"
+)
+
+
+def test_increment_column_prefers_insert_time_over_update_time():
+    assert increment_column(
+        [
+            {"name": "updated_at", "type": "timestamp"},
+            {"name": "loaded_at", "type": "timestamp"},
+        ]
+    ) == "loaded_at"
+
+
+def test_increment_watermark_rejects_future_values_and_keeps_native_precision():
+    future = datetime.now(timezone.utc) + timedelta(minutes=6)
+    nanosecond_value = "2026-12-10 12:00:00.123456789 +00:00"
+    nanosecond_future = future.strftime("%Y-%m-%d %H:%M:%S.%f") + "789 +00:00"
+
+    assert _valid_increment_watermark(future, "orders", "loaded_at", "timestamp") is None
+    assert (
+        _valid_increment_watermark(nanosecond_future, "orders", "loaded_at", "TIMESTAMP_NS")
+        is None
+    )
+    assert _normalize_increment_watermark("2026-12-10", "date") == date(2026, 12, 10)
+    assert (
+        _normalize_increment_watermark("2026-12-10T00:00:00+00:00", "date")
+        == date(2026, 12, 10)
+    )
+    assert _normalize_increment_watermark(nanosecond_value, "TIMESTAMP_TZ(9)") == nanosecond_value
+
+
+@pytest.mark.parametrize("offset", ["+00:00", "-05:30"])
+def test_zoned_nanosecond_watermark_keeps_precision_and_accepts_legacy_spacing(offset):
+    cursor = f"2026-12-10 12:00:00.123456789{offset}"
+    legacy_cursor = f"2026-12-10 12:00:00.123456789 {offset}"
+
+    assert _valid_increment_watermark(cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)") == cursor
+    assert (
+        _valid_increment_watermark(legacy_cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)")
+        == legacy_cursor
+    )
+
+
+@requires_duckdb
+def test_profile_and_detect_seeds_nanosecond_increment_watermark(tmp_path):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    connector._conn = duckdb.connect(str(tmp_path / "nanosecond.duckdb"))
+    connector._conn.execute(
+        "CREATE TABLE events (loaded_at TIMESTAMP_NS, reading DOUBLE)"
+    )
+    connector._conn.execute(
+        "INSERT INTO events VALUES "
+        "('2026-12-10 12:00:00.123456789', 1.0), "
+        "('2026-12-10 12:00:00.123456790', 2.0)"
+    )
+    store = ProfileStore(tmp_path / "nanosecond-profiles.db")
+
+    profile_and_detect(connector, store, "events")
+
+    watermark = store.get_latest_profile(
+        "events", f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    )
+    assert watermark is not None
+    assert watermark[LAST_MODIFIED] == "2026-12-10 12:00:00.12345679"
+
+
+def _setup(tmp_path, *, save_baseline=True, reading_value=1.0):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    db = tmp_path / "warehouse.duckdb"
+    connector = DuckDBConnector("duckdb:///:memory:")
+    connector._conn = duckdb.connect(str(db))
+    start = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=2)
+    connector._conn.execute(
+        "CREATE TABLE orders AS "
+        "SELECT i AS id, ? + i * INTERVAL '1 second' AS updated_at, "
+        "? + i * INTERVAL '1 second' AS loaded_at, "
+        "CASE WHEN i % 25 = 0 THEN NULL ELSE ? END AS reading "
+        "FROM range(100000) t(i)",
+        [start, start, reading_value],
+    )
+    store = ProfileStore(tmp_path / "profiles.db")
+    if save_baseline:
+        profile_and_detect(connector, store, "orders")
+    latest = start + timedelta(seconds=99_999)
+    return connector, store, latest
+
+
+def _append(connector, start_id, row_count, loaded_at, null_count, reading_value=1.0):
+    connector._conn.execute(
+        "INSERT INTO orders (id, updated_at, loaded_at, reading) "
+        "SELECT i, ?, ?, CASE WHEN i - ? < ? THEN NULL ELSE ? END "
+        "FROM range(?, ?) t(i)",
+        [
+            loaded_at,
+            loaded_at,
+            start_id,
+            null_count,
+            reading_value,
+            start_id,
+            start_id + row_count,
+        ],
+    )
+
+
+def _increment_history(store):
+    return store.get_profile_history(
+        "orders", "increment", days=None, limit=ADAPTIVE_HISTORY_LIMIT
+    )
+
+
+@requires_duckdb
+def test_increment_volume_detects_small_batch_after_regular_loads(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+
+    row_counts = [990, 1010, 1000, 1020, 980]
+    next_id = 100_000
+    for index, row_count in enumerate(row_counts):
+        _append(connector, next_id, row_count, latest + timedelta(seconds=index + 1), 0)
+        next_id += row_count
+        anomalies, _ = profile_and_detect(connector, store, "orders")
+        assert not any(
+            anomaly["type"] == VOLUME_DROP and anomaly.get("current") == row_count
+            for anomaly in anomalies
+        )
+
+    assert len(_increment_history(store)) == 5
+
+    _append(connector, next_id, 100, latest + timedelta(seconds=6), 0)
+    anomalies, _ = profile_and_detect(connector, store, "orders")
+
+    assert any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 100
+        for anomaly in anomalies
+    )
+
+
+@requires_duckdb
+def test_repeated_critical_increment_batches_are_counted_separately(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+    next_id = 100_000
+    for index, row_count in enumerate([990, 1010, 1000, 1020, 980], start=1):
+        _append(connector, next_id, row_count, latest + timedelta(seconds=index), 0)
+        next_id += row_count
+        profile_and_detect(connector, store, "orders")
+
+    _append(connector, next_id, 500, latest + timedelta(seconds=6), 0)
+    first_anomalies, _ = profile_and_detect(connector, store, "orders")
+    assert any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in first_anomalies
+    )
+    assert len(_increment_history(store)) == 5
+
+    _append(connector, next_id + 500, 500, latest + timedelta(seconds=7), 0)
+    second_anomalies, _ = profile_and_detect(connector, store, "orders")
+
+    assert any(
+        anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in second_anomalies
+    )
+
+
+@requires_duckdb
+def test_critical_increment_is_reported_once_for_each_batch(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+    next_id = 100_000
+    for index, row_count in enumerate([990, 1010, 1000, 1020, 980], start=1):
+        _append(connector, next_id, row_count, latest + timedelta(seconds=index), 0)
+        next_id += row_count
+        profile_and_detect(connector, store, "orders")
+
+    _append(connector, next_id, 500, latest + timedelta(seconds=6), 0)
+    next_id += 500
+    first_anomalies, _ = profile_and_detect(connector, store, "orders")
+    retry_anomalies, _ = profile_and_detect(connector, store, "orders")
+
+    assert len(_increment_history(store)) == 5
+    assert any(
+        anomaly["metric"] == METRIC_INCREMENT_ROW_COUNT
+        and anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in first_anomalies
+    )
+    assert not any(
+        anomaly.get("metric") == METRIC_INCREMENT_ROW_COUNT for anomaly in retry_anomalies
+    )
+
+    _append(connector, next_id, 500, latest + timedelta(seconds=7), 0)
+    next_id += 500
+    second_batch_anomalies, _ = profile_and_detect(connector, store, "orders")
+    unchanged_retry_anomalies, _ = profile_and_detect(connector, store, "orders")
+    assert any(
+        anomaly["metric"] == METRIC_INCREMENT_ROW_COUNT
+        and anomaly["type"] == VOLUME_DROP
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly["current"] == 500
+        for anomaly in second_batch_anomalies
+    )
+    assert not any(
+        anomaly.get("metric") == METRIC_INCREMENT_ROW_COUNT
+        for anomaly in unchanged_retry_anomalies
+    )
+
+    _append(connector, next_id, 1000, latest + timedelta(seconds=8), 0)
+    recovered_anomalies, _ = profile_and_detect(connector, store, "orders")
+    unchanged_after_recovery, _ = profile_and_detect(connector, store, "orders")
+
+    assert not any(
+        anomaly.get("metric") == METRIC_INCREMENT_ROW_COUNT
+        for anomaly in recovered_anomalies + unchanged_after_recovery
+    )
+    assert len(_increment_history(store)) == 6
+
+
+def test_increment_severity_is_capped_until_history_is_usable_and_for_update_time():
+    current = {"row_count": 100, "columns": {}}
+    stored = {"row_count": 1000, "columns": {}}
+    history = [{"row_count": count, "columns": {}} for count in (900, 950, 1000, 1050, 1100)]
+
+    limited_history = _increment_anomalies("orders", current, stored, history[:2])
+    update_cursor = _increment_anomalies(
+        "orders", current, stored, history, update_timestamp=True
+    )
+
+    assert limited_history[0]["metric"] == METRIC_INCREMENT_ROW_COUNT
+    assert limited_history[0]["severity"] == Severity.WARNING
+    assert "limited increment history" in limited_history[0]["message"]
+    assert update_cursor[0]["severity"] == Severity.WARNING
+    assert "Update-time increment:" in update_cursor[0]["message"]
+    assert "update-time cursor" in update_cursor[0]["message"]
+
+
+def test_small_increment_does_not_trigger_column_rate_findings():
+    reading = {"row_count": 2, "columns": {"reading": {"null_rate": 0.5, "mean": 1.0}}}
+    baseline = {"row_count": 100, "columns": {"reading": {"null_rate": 0.05, "mean": 1.0}}}
+    history = [
+        {"row_count": 100, "columns": {"reading": {"null_rate": 0.05, "mean": 1.0}}}
+        for _ in range(5)
+    ]
+
+    anomalies = _increment_anomalies("orders", reading, baseline, history)
+
+    assert all(anomaly["metric"] != "increment_null_rate" for anomaly in anomalies)
+    assert all(anomaly["metric"] != "increment_mean" for anomaly in anomalies)
+
+
+@requires_duckdb
+def test_accepting_a_critical_increment_does_not_save_a_pending_finding(tmp_path):
+    from scherlok.approvals import ProposedBaseline, accept_baseline
+
+    connector, store, latest = _setup(tmp_path)
+    next_id = 100_000
+    for index, row_count in enumerate([990, 1010, 1000, 1020, 980], start=1):
+        _append(connector, next_id, row_count, latest + timedelta(seconds=index), 0)
+        next_id += row_count
+        profile_and_detect(connector, store, "orders")
+
+    _append(connector, next_id, 100, latest + timedelta(seconds=6), 0)
+    anomalies, reading = inspect_table(connector, store, "orders")
+    assert any(
+        anomaly.get("metric") == METRIC_INCREMENT_ROW_COUNT
+        and anomaly["severity"] == Severity.CRITICAL
+        for anomaly in anomalies
+    )
+    assert all(
+        not profile_type.startswith("increment_pending:")
+        for profile_type, _profile in reading.profiles()
+    )
+
+    proposal = ProposedBaseline("orders", reading, anomalies, before=None)
+    accept_baseline(
+        store,
+        proposal,
+        proposal.approval(scope=None, approved_by="test", reason="accept increment"),
+    )
+
+    assert store.get_latest_profile("orders", "increment")["row_count"] == 100
+    assert store.get_latest_profile("orders", "increment_pending:updated_at") is None
+
+
+@requires_duckdb
+def test_increment_null_rate_detects_new_nulls_hidden_by_cumulative_profile(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+
+    null_counts = [40, 50, 60, 45, 55]
+    next_id = 100_000
+    for index, null_count in enumerate(null_counts):
+        _append(connector, next_id, 1000, latest + timedelta(seconds=index + 1), null_count)
+        next_id += 1000
+        profile_and_detect(connector, store, "orders")
+
+    before = store.get_latest_profile("orders", "distribution:reading")
+    _append(connector, next_id, 1000, latest + timedelta(seconds=6), 450)
+    anomalies, _ = profile_and_detect(connector, store, "orders")
+    whole_null_count = connector._conn.execute(
+        "SELECT COUNT(*) - COUNT(reading) FROM orders"
+    ).fetchone()[0]
+    whole_table_rate = whole_null_count / connector.get_row_count("orders")
+
+    assert before["null_rate"] < 0.05
+    assert abs(whole_table_rate - before["null_rate"]) < 0.01
+    assert any(
+        anomaly["type"] == NULL_RATE_CHANGE
+        and anomaly.get("column") == "reading"
+        and anomaly["severity"] == Severity.CRITICAL
+        and anomaly.get("current") == 0.45
+        for anomaly in anomalies
+    )
+
+
+@requires_duckdb
+def test_increment_mean_shift_is_visible_when_cumulative_mean_is_stable(tmp_path):
+    connector, store, latest = _setup(tmp_path, reading_value=10.0)
+
+    values = [9.8, 10.2, 9.9, 10.1, 10.0]
+    next_id = 100_000
+    for index, value in enumerate(values):
+        _append(
+            connector,
+            next_id,
+            1000,
+            latest + timedelta(seconds=index + 1),
+            40,
+            value,
+        )
+        next_id += 1000
+        profile_and_detect(connector, store, "orders")
+
+    before = store.get_latest_profile("orders", "distribution:reading")
+    _append(connector, next_id, 1000, latest + timedelta(seconds=6), 40, 20.0)
+    anomalies, _ = profile_and_detect(connector, store, "orders")
+    full_mean = connector._conn.execute("SELECT AVG(reading) FROM orders").fetchone()[0]
+
+    assert abs(full_mean - before["mean"]) / before["mean"] < 0.01
+    assert any(
+        anomaly["type"] == DISTRIBUTION_SHIFT
+        and anomaly.get("column") == "reading"
+        and anomaly.get("current") == 20.0
+        for anomaly in anomalies
+    )
+
+
+@requires_duckdb
+def test_first_freshness_read_skips_increment_scan_until_baseline_exists(tmp_path):
+    connector, store, _ = _setup(tmp_path, save_baseline=False)
+    calls = []
+    original = connector.get_table_stats
+
+    def get_table_stats(table, columns, **kwargs):
+        calls.append(kwargs)
+        return original(table, columns, **kwargs)
+
+    connector.get_table_stats = get_table_stats
+    profile_and_detect(connector, store, "orders")
+
+    assert calls and all(not call for call in calls)
+    assert store.get_latest_profile("orders", "increment") is None
+
+
+@requires_duckdb
+def test_locked_profile_run_skips_increment_scan_and_keeps_saved_cursor(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+    watermark_type = f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    before = store.get_latest_profile("orders", watermark_type)
+    calls = []
+    original = connector.get_table_stats
+
+    def record_scan(table, columns, **kwargs):
+        if kwargs.get("freshness_column"):
+            calls.append(True)
+        return original(table, columns, **kwargs)
+
+    connector.get_table_stats = record_scan
+    _append(connector, 100_000, 100, latest + timedelta(seconds=1), 0)
+
+    profile_and_detect(connector, store, "orders", persist=False)
+
+    assert calls == []
+    assert store.get_latest_profile("orders", watermark_type) == before
+
+
+@requires_duckdb
+def test_verify_ignoring_volume_skips_increment_scan(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+    calls = []
+    original = connector.get_table_stats
+
+    def record_scan(table, columns, **kwargs):
+        if kwargs.get("freshness_column"):
+            calls.append(True)
+        return original(table, columns, **kwargs)
+
+    connector.get_table_stats = record_scan
+    _append(connector, 100_000, 100, latest + timedelta(seconds=1), 0)
+
+    result = verify_tables(connector, store, ["orders"], ignore=[CHECK_VOLUME])
+
+    assert result.ignored == [CHECK_VOLUME]
+    assert calls == []
+
+
+@requires_duckdb
+def test_increment_query_error_isolated_without_advancing_watermark(tmp_path, caplog):
+    connector, store, latest = _setup(tmp_path)
+    watermark_type = f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    before = store.get_latest_profile("orders", watermark_type)
+
+    original = connector.get_table_stats
+
+    def fail_scan(table, columns, **kwargs):
+        if kwargs.get("freshness_column"):
+            raise RuntimeError("wide aggregate failed")
+        return original(table, columns, **kwargs)
+
+    connector.get_table_stats = fail_scan
+    _append(connector, 100_000, 100, latest + timedelta(seconds=1), 0)
+
+    anomalies, reading = inspect_table(connector, store, "orders")
+
+    assert not anomalies
+    assert reading.increment is None
+    assert store.get_latest_profile("orders", watermark_type) == before
+    assert "Skipping increment profile for orders.loaded_at" in caplog.text
+    assert "wide aggregate failed" in caplog.text
+
+
+@requires_duckdb
+def test_zero_new_rows_do_not_create_an_increment_profile_or_stall_finding(tmp_path):
+    connector, store, _ = _setup(tmp_path)
+
+    anomalies, _ = profile_and_detect(connector, store, "orders")
+
+    assert store.get_latest_profile("orders", "increment") is None
+    assert not any(anomaly["type"] == TABLE_EMPTY for anomaly in anomalies)
+
+
+@requires_duckdb
+def test_increment_history_is_not_compared_across_freshness_columns(tmp_path):
+    connector, store, latest = _setup(tmp_path)
+    for count in [9990, 10000, 10010, 10020, 10030]:
+        store.save_profile(
+            "orders",
+            "increment",
+            {"row_count": count, "freshness_column": "updated_at", "columns": {}},
+        )
+
+    _append(connector, 100_000, 1000, latest + timedelta(seconds=1), 0)
+    first_anomalies, _ = profile_and_detect(connector, store, "orders")
+    assert not any(
+        anomaly["type"] == VOLUME_DROP and anomaly.get("current") == 1000
+        for anomaly in first_anomalies
+    )
+    assert store.get_latest_profile("orders", "increment")["freshness_column"] == "loaded_at"
+
+    _append(connector, 101_000, 900, latest + timedelta(seconds=2), 0)
+    second_anomalies, _ = profile_and_detect(connector, store, "orders")
+
+    assert not any(
+        anomaly["type"] == VOLUME_DROP and anomaly.get("current") == 900
+        for anomaly in second_anomalies
+    )
+
+
+@requires_duckdb
+def test_increment_tracking_runs_when_metadata_is_the_normal_freshness_source(tmp_path):
+    connector, store, latest = _setup(tmp_path, save_baseline=False)
+    connector.METADATA_IS_LAST_WRITE = True
+    connector.get_last_modified = lambda _table: datetime.now(timezone.utc)
+
+    profile_and_detect(connector, store, "orders")
+    freshness = store.get_latest_profile("orders", "freshness")
+    assert freshness[FRESHNESS_SOURCE] == SOURCE_METADATA
+    assert store.get_latest_profile(
+        "orders", f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    ) is not None
+
+    _append(connector, 100_000, 100, latest + timedelta(seconds=1), 0)
+    profile_and_detect(connector, store, "orders")
+
+    assert store.get_latest_profile("orders", "increment")["row_count"] == 100
+
+
+@requires_duckdb
+def test_increment_query_watermark_covers_rows_arriving_between_freshness_and_aggregate_reads(
+    tmp_path,
+):
+    connector, store, latest = _setup(tmp_path)
+    original = connector.get_table_stats
+    inserted_between_reads = False
+
+    def insert_before_aggregate(table, columns, **kwargs):
+        nonlocal inserted_between_reads
+        if kwargs.get("freshness_column") and not inserted_between_reads:
+            _append(connector, 100_005, 5, latest + timedelta(seconds=2), 0)
+            inserted_between_reads = True
+        return original(table, columns, **kwargs)
+
+    connector.get_table_stats = insert_before_aggregate
+    _append(connector, 100_000, 5, latest + timedelta(seconds=1), 0)
+    profile_and_detect(connector, store, "orders")
+
+    assert inserted_between_reads
+    first_increment = store.get_latest_profile("orders", "increment")
+    first_watermark = store.get_latest_profile(
+        "orders", f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    )
+    assert first_increment["row_count"] == 10
+    assert first_watermark["last_modified"] == (
+        latest + timedelta(seconds=2)
+    ).replace(tzinfo=timezone.utc).isoformat()
+
+    connector.get_table_stats = original
+    _append(connector, 100_010, 9, latest + timedelta(seconds=3), 0)
+    profile_and_detect(connector, store, "orders")
+
+    assert store.get_latest_profile("orders", "increment")["row_count"] == 9
+
+
+def test_increment_and_watermark_profiles_save_or_rollback_together(tmp_path):
+    store = ProfileStore(tmp_path / "atomic-profiles.db")
+    watermark_type = f"{INCREMENT_WATERMARK_PROFILE_PREFIX}updated_at"
+    first_watermark = {
+        FRESHNESS_COLUMN: "updated_at",
+        LAST_MODIFIED: "2026-12-10T00:00:00+00:00",
+    }
+    first_reading = TableReading(
+        volume={"row_count": 100},
+        schema={"version": 1},
+        freshness={},
+        increment={"row_count": 5, FRESHNESS_COLUMN: "updated_at", "columns": {}},
+        increment_watermarks={"updated_at": first_watermark},
+    )
+
+    save_reading(store, "orders", first_reading)
+    assert store.get_latest_profile("orders", "increment")["row_count"] == 5
+    assert store.get_latest_profile("orders", watermark_type) == first_watermark
+
+    invalid_watermark = {object(): "invalid JSON object key"}
+    second_reading = TableReading(
+        volume={"row_count": 200},
+        schema={"version": 2},
+        freshness={"last_modified": "newer"},
+        increment={"row_count": 9, FRESHNESS_COLUMN: "updated_at", "columns": {}},
+        increment_watermarks={"updated_at": invalid_watermark},
+    )
+    with pytest.raises(TypeError, match="keys must be str"):
+        save_reading(store, "orders", second_reading)
+
+    assert store.get_latest_profile("orders", "volume")["row_count"] == 100
+    assert store.get_latest_profile("orders", "schema") == {"version": 1}
+    assert store.get_latest_profile("orders", "increment")["row_count"] == 5
+    assert store.get_latest_profile("orders", watermark_type) == first_watermark
+    store.close()
+
+
+@requires_duckdb
+def test_table_without_freshness_column_keeps_existing_profile_path(tmp_path):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    connector._conn = duckdb.connect(str(tmp_path / "plain.duckdb"))
+    connector._conn.execute("CREATE TABLE plain AS SELECT i AS id FROM range(10) t(i)")
+    store = ProfileStore(tmp_path / "plain-profiles.db")
+    calls = []
+    original = connector.get_table_stats
+
+    def get_table_stats(table, columns, **kwargs):
+        calls.append(kwargs)
+        return original(table, columns, **kwargs)
+
+    connector.get_table_stats = get_table_stats
+    profile_and_detect(connector, store, "plain")
+
+    assert calls == [{}]
+    assert store.get_latest_profile("plain", "increment") is None

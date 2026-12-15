@@ -206,7 +206,10 @@ def test_a_critical_anomaly_of_any_type_saves_none_of_the_tables_profiles(severi
         anomalies, _ = profile_and_detect(FakeConnector(orders=BASELINE_ROWS), store, TABLE)
 
     assert added in anomalies
-    assert [c.args[1] for c in store.save_profile.call_args_list] == saved
+    if saved:
+        assert [profile_type for profile_type, _ in store.save_profiles.call_args.args[1]] == saved
+    else:
+        store.save_profiles.assert_not_called()
     store.save_anomalies.assert_not_called()  # anomalies are the caller's to save
 
 

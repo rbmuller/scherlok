@@ -5,9 +5,12 @@ from datetime import datetime
 from typing import Any
 
 from scherlok.connectors.base import (
+    DATETIME_PRECISION,
     TABLE_NAME_SEPARATOR,
     BaseConnector,
     RelationNamespace,
+    _has_submicrosecond_precision,
+    _has_time_zone,
     quote_ansi_identifier,
 )
 
@@ -126,7 +129,7 @@ class SnowflakeConnector(BaseConnector):
         first_line = msg.splitlines()[0] if msg else "unknown error"
         return first_line
 
-    def _query(self, sql: str, params: Sequence[str] | None = None) -> list[dict]:
+    def _query(self, sql: str, params: Sequence[Any] | None = None) -> list[dict]:
         """Execute a query and return results as list of dicts.
 
         ``params`` are bound to the ``%s`` placeholders of ``sql`` by the
@@ -179,9 +182,13 @@ class SnowflakeConnector(BaseConnector):
             part.upper() for part in (self._database, self._schema, table)
         )
 
-    def _fetch_one(self, sql: str) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by lower-case column alias."""
-        return self._query(sql)[0]
+        if parameters is None:
+            return self._query(sql)[0]
+        return self._query(sql, parameters)[0]
 
     def namespace(self) -> RelationNamespace:
         """The database and schema of the connection string."""
@@ -207,7 +214,7 @@ class SnowflakeConnector(BaseConnector):
     def get_columns(self, table: str) -> list[dict]:
         """Return column metadata from INFORMATION_SCHEMA."""
         sql = (
-            f"SELECT column_name, data_type, is_nullable "
+            f"SELECT column_name, data_type, is_nullable, datetime_precision "
             f"FROM {self._database_metadata(_COLUMNS_VIEW)} "
             f"WHERE table_schema = %s "
             f"AND table_name = %s "
@@ -219,9 +226,23 @@ class SnowflakeConnector(BaseConnector):
                 "name": r["column_name"].lower(),
                 "type": r["data_type"],
                 "nullable": r["is_nullable"] == "YES",
+                **(
+                    {DATETIME_PRECISION: int(r[DATETIME_PRECISION])}
+                    if r.get(DATETIME_PRECISION) is not None
+                    and str(r["data_type"]).upper().startswith("TIMESTAMP")
+                    else {}
+                ),
             }
             for r in rows
         ]
+
+    def _latest_watermark_value(self, quoted_column: str, data_type: object) -> str:
+        if not _has_submicrosecond_precision(data_type):
+            return super()._latest_watermark_value(quoted_column, data_type)
+        format_model = "YYYY-MM-DD HH24:MI:SS.FF9"
+        if _has_time_zone(str(data_type or "")):
+            format_model += "TZH:TZM"
+        return f"TO_VARCHAR(MAX({quoted_column}), '{format_model}')"
 
     def get_column_stats(self, table: str, column: str) -> dict:
         """Calculate statistics for a column."""

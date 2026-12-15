@@ -82,6 +82,53 @@ class TestSnowflakeConnector:
         assert cols[1]["nullable"] is True
 
     @patch("scherlok.connectors.snowflake.SnowflakeConnector._query")
+    def test_get_columns_preserves_timestamp_precision(self, mock_query):
+        from scherlok.connectors.snowflake import SnowflakeConnector
+
+        mock_query.return_value = [
+            {
+                "column_name": "LOADED_AT",
+                "data_type": "TIMESTAMP_NTZ",
+                "is_nullable": "NO",
+                "datetime_precision": 9,
+            }
+        ]
+        connector = SnowflakeConnector("snowflake://acc/db/schema")
+        connector._conn = MagicMock()
+
+        columns = connector.get_columns("events")
+
+        assert columns[0]["type"] == "TIMESTAMP_NTZ"
+        assert columns[0]["datetime_precision"] == 9
+
+        from scherlok.profiler.schema import profile_schema
+
+        assert profile_schema(connector, "events") == {
+            "columns": [{"name": "loaded_at", "type": "TIMESTAMP_NTZ", "nullable": False}]
+        }
+
+    @pytest.mark.parametrize(
+        ("data_type", "format_model"),
+        [
+            ("TIMESTAMP_NTZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9"),
+            ("TIMESTAMP_TZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9TZH:TZM"),
+            ("TIMESTAMP_LTZ(9)", "YYYY-MM-DD HH24:MI:SS.FF9TZH:TZM"),
+        ],
+    )
+    def test_get_latest_timestamp_uses_explicit_nanosecond_format(self, data_type, format_model):
+        from scherlok.connectors.snowflake import SnowflakeConnector
+
+        connector = SnowflakeConnector("snowflake://acc/db/schema")
+        captured = {}
+        connector._fetch_one = lambda sql, parameters=None: captured.update(
+            sql=sql, parameters=parameters
+        ) or {"latest": "2026-12-10 12:00:00.123456789"}
+
+        connector.get_latest_timestamp("events", "loaded_at", data_type)
+
+        assert f"TO_VARCHAR(MAX(\"LOADED_AT\"), '{format_model}')" in captured["sql"]
+
+    @patch("scherlok.connectors.snowflake.SnowflakeConnector._query")
     def test_get_column_stats(self, mock_query):
         from scherlok.connectors.snowflake import SnowflakeConnector
 
