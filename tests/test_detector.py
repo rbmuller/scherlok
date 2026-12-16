@@ -191,6 +191,34 @@ class TestFreshnessDetector:
         anomalies = detect_freshness_anomalies("t", current, stored)
         assert len(anomalies) == 0
 
+    def test_critical_when_sub_hour_baseline_misses_a_daily_load(self):
+        """#174: a daily table checked 0.83h after loading must alert
+        when the load is missed, not skip the check."""
+        current = {"hours_since_update": 24.83}
+        stored = {"hours_since_update": 0.83}
+        anomalies = detect_freshness_anomalies("t", current, stored)
+        assert len(anomalies) == 1
+        assert anomalies[0]["type"] == "freshness_critical"
+        assert anomalies[0]["severity"] == Severity.CRITICAL
+        # The message and baseline show the age that was really stored.
+        assert "expected ~0.8h" in anomalies[0]["message"]
+        assert anomalies[0]["baseline"] == 0.83
+
+    def test_no_anomaly_when_frequent_table_age_grows_within_the_floor(self):
+        current = {"hours_since_update": 0.5}
+        stored = {"hours_since_update": 0.05}
+        anomalies = detect_freshness_anomalies("t", current, stored)
+        assert len(anomalies) == 0
+
+    def test_warning_when_stored_age_is_zero(self):
+        """A future timestamp stores age 0; 3h later is stale vs the floor."""
+        current = {"hours_since_update": 3.0}
+        stored = {"hours_since_update": 0.0}
+        anomalies = detect_freshness_anomalies("t", current, stored)
+        assert len(anomalies) == 1
+        assert anomalies[0]["type"] == "freshness_stale"
+        assert anomalies[0]["severity"] == Severity.WARNING
+
     def test_a_column_based_age_names_the_column(self):
         current = {"hours_since_update": 48.0, "freshness_source": "column",
                    "freshness_column": "updated_at"}

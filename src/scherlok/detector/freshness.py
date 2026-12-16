@@ -14,7 +14,9 @@ from scherlok.profiler.freshness import (
 # If hours_since_update doubles vs stored profile, something may be wrong
 FRESHNESS_WARNING_MULTIPLIER = 2.0
 FRESHNESS_CRITICAL_MULTIPLIER = 4.0
-# Minimum hours to consider stale (avoids false positives on small tables)
+# Floor for the expected age: a table whose usual age is under an hour
+# must still reach 2h/4h before alerting, but a missed load is compared
+# against this floor instead of skipping the check entirely.
 FRESHNESS_MIN_HOURS = 1.0
 
 
@@ -42,10 +44,8 @@ def detect_freshness_anomalies(
     if (source, column) != _source(stored_profile):
         return anomalies
 
-    if stored_hours < FRESHNESS_MIN_HOURS:
-        return anomalies
-
-    ratio = current_hours / stored_hours if stored_hours > 0 else 0
+    expected_hours = max(stored_hours, FRESHNESS_MIN_HOURS)
+    ratio = current_hours / expected_hours
     basis = f"; based on {column}" if source == SOURCE_COLUMN else ""
 
     if ratio >= FRESHNESS_CRITICAL_MULTIPLIER:
