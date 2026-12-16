@@ -86,6 +86,8 @@ scherlok config --no-baseline-locked    # back to learning
 
 With baselines locked, only `accept` writes them, including the first baseline of a new table. `watch`, `ci`, `check`, `dbt`, `dbt-run-and-watch` and the MCP `watch` and `check` tools still compare, alert, and save anomalies and run records, but no profiles; `investigate` and the MCP `investigate` tool refuse. Locking is off by default. `SCHERLOK_BASELINE_LOCKED` locks with any value but an empty string, `0`, `false`, `no` or `off`, and can't unlock a lock saved with `scherlok config`.
 
+Each `accept` starts a new learning window for that table and connection. While locked, checks use fixed thresholds against the last accepted profile. Even after six approvals, only the latest reading is in the window, so the five samples needed for an adaptive baseline never accumulate. Older profiles remain visible in history.
+
 `accept` is deliberately not an MCP tool, so an agent can't approve its own change with a tool call.
 
 !!! warning "A guardrail, not a security boundary"

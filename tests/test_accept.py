@@ -442,6 +442,28 @@ def test_locked_watch_ci_and_check_compare_without_saving_profiles(
 
 
 @needs_duckdb
+def test_locked_watch_uses_the_latest_acceptance_after_six_approvals(
+    warehouse, isolated_scherlok_dir, monkeypatch
+):
+    monkeypatch.setenv(ENV_BASELINE_LOCKED, LOCKED)
+    for rows in (1000, 990, 980, 970, 960, 400):
+        _keep_rows(warehouse, rows)
+        accepted = _accept("--yes")
+        assert accepted.exit_code == 0, accepted.output
+
+    # 300 is a 25% drop from the last approval, but a critical drop from the median.
+    _keep_rows(warehouse, 300)
+    watched = _invoke("watch")
+
+    assert watched.exit_code == 0, watched.output
+    history = _store(isolated_scherlok_dir).get_anomaly_history()
+    [drop] = [a for a in history if a["type"] == VOLUME_DROP]
+    assert drop["baseline"] == 400
+    assert drop["severity"] == "WARNING"
+    assert _learned_rows(isolated_scherlok_dir) == 400
+
+
+@needs_duckdb
 def test_locked_investigate_refuses_and_accept_still_writes(
     warehouse, isolated_scherlok_dir, monkeypatch
 ):
