@@ -1,5 +1,9 @@
 """Freshness anomaly detection — tables not updated within expected cadence."""
 
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from statistics import median
+
 from scherlok.detector.anomaly_types import FRESHNESS_CRITICAL, FRESHNESS_STALE
 from scherlok.detector.fields import METRIC_HOURS_SINCE_UPDATE, make_anomaly
 from scherlok.detector.severity import Severity
@@ -7,8 +11,10 @@ from scherlok.profiler.freshness import (
     FRESHNESS_COLUMN,
     FRESHNESS_SOURCE,
     HOURS_SINCE_UPDATE,
+    LAST_MODIFIED,
     SOURCE_COLUMN,
     SOURCE_METADATA,
+    _as_utc_datetime,
 )
 
 # If hours_since_update doubles vs stored profile, something may be wrong
@@ -18,12 +24,47 @@ FRESHNESS_CRITICAL_MULTIPLIER = 4.0
 # must still reach 2h/4h before alerting, but a missed load is compared
 # against this floor instead of skipping the check entirely.
 FRESHNESS_MIN_HOURS = 1.0
+FRESHNESS_HISTORY_DAYS = 35
+MIN_WEEKLY_SAMPLES = 3
+
+
+def _scheduled_age(
+    history: Sequence[dict], source: tuple[str, str | None], now: datetime
+) -> float | None:
+    """Estimate the usual age at this hour of the week from distinct loads."""
+    samples: dict[object, float] = {}
+    weeks: set[tuple[int, int]] = set()
+    for profile in sorted(history, key=lambda item: str(item.get("_created_at") or "")):
+        taken = _as_utc_datetime(profile.get("_created_at"))
+        updated = _as_utc_datetime(profile.get(LAST_MODIFIED))
+        age = profile.get(HOURS_SINCE_UPDATE)
+        if (
+            taken is None
+            or updated is None
+            or not isinstance(age, (int, float))
+            or age < 0
+            or taken >= now
+            or (taken.weekday(), taken.hour) != (now.weekday(), now.hour)
+            or _source(profile) != source
+        ):
+            continue
+        week = taken.isocalendar()[:2]
+        if week in weeks or updated in samples:
+            continue
+        weeks.add(week)
+        samples[updated] = float(age)
+    if len(samples) < MIN_WEEKLY_SAMPLES:
+        return None
+    return median(samples.values())
 
 
 def detect_freshness_anomalies(
     table: str,
     current_profile: dict,
     stored_profile: dict,
+    *,
+    history: Sequence[dict] = (),
+    now: datetime | None = None,
 ) -> list[dict]:
     """Compare current freshness against stored profile.
 
@@ -44,16 +85,18 @@ def detect_freshness_anomalies(
     if (source, column) != _source(stored_profile):
         return anomalies
 
-    expected_hours = max(stored_hours, FRESHNESS_MIN_HOURS)
+    scheduled_age = _scheduled_age(history, (source, column), now or datetime.now(timezone.utc))
+    usual_hours = stored_hours if scheduled_age is None else scheduled_age
+    expected_hours = max(usual_hours, FRESHNESS_MIN_HOURS)
     ratio = current_hours / expected_hours
     basis = f"; based on {column}" if source == SOURCE_COLUMN else ""
-    if stored_hours < FRESHNESS_MIN_HOURS:
+    if usual_hours < FRESHNESS_MIN_HOURS:
         expectation = (
-            f"usual age ~{stored_hours:.1f}h; "
+            f"usual age ~{usual_hours:.1f}h; "
             f"{ratio:.1f}x the {FRESHNESS_MIN_HOURS:.1f}h minimum"
         )
     else:
-        expectation = f"expected ~{stored_hours:.1f}h, {ratio:.1f}x overdue"
+        expectation = f"expected ~{usual_hours:.1f}h, {ratio:.1f}x overdue"
 
     if ratio >= FRESHNESS_CRITICAL_MULTIPLIER:
         anomaly_type = FRESHNESS_CRITICAL
@@ -79,7 +122,7 @@ def detect_freshness_anomalies(
         severity,
         column=column,
         metric=METRIC_HOURS_SINCE_UPDATE,
-        baseline=stored_hours,
+        baseline=usual_hours,
         current=current_hours,
     ))
     return anomalies

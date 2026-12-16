@@ -43,7 +43,7 @@ from scherlok.detector.fields import (
     METRIC_ROW_COUNT,
     anomaly_details,
 )
-from scherlok.detector.freshness import detect_freshness_anomalies
+from scherlok.detector.freshness import FRESHNESS_HISTORY_DAYS, detect_freshness_anomalies
 from scherlok.detector.new_table import (
     detect_new_table_anomalies,
     escalate_new_table_anomalies,
@@ -280,7 +280,14 @@ def inspect_table(
         )
         stored_fresh = store.get_latest_profile(table, FRESHNESS_PROFILE)
         if stored_fresh:
-            anomalies.extend(detect_freshness_anomalies(table, current_fresh, stored_fresh))
+            freshness_history = store.get_profile_history(
+                table, FRESHNESS_PROFILE, days=FRESHNESS_HISTORY_DAYS
+            )
+            anomalies.extend(
+                detect_freshness_anomalies(
+                    table, current_fresh, stored_fresh, history=freshness_history
+                )
+            )
 
     current_increment: dict | None = None
     increment_watermarks: dict[str, dict] = {}

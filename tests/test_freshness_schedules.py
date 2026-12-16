@@ -79,3 +79,85 @@ def test_a_pause_the_schedule_always_has_raises_nothing(days, hours):
     loads = _hourly_loads(days, hours)
 
     assert _alerts(loads, _hourly_watches()) == []
+
+def _scheduled_reading(now: datetime, last_load: datetime) -> dict:
+    return {
+        "_created_at": now.isoformat(),
+        LAST_MODIFIED: last_load.isoformat(),
+        HOURS_SINCE_UPDATE: (now - last_load).total_seconds() / SECONDS_PER_HOUR,
+        FRESHNESS_SOURCE: SOURCE_METADATA,
+        FRESHNESS_COLUMN: None,
+    }
+
+
+@pytest.mark.parametrize("weekdays_only", [False, True])
+def test_learned_business_schedule_ignores_nights_and_weekends(weekdays_only):
+    loads = _hourly_loads(
+        [d for d in range(42) if not weekdays_only or d % 7 < 5], BUSINESS_HOURS
+    )
+    history = []
+    previous = None
+    for hour in range(42 * 24):
+        now = MONDAY + timedelta(hours=hour, minutes=30)
+        last_load = max((load for load in loads if load <= now), default=None)
+        if last_load is None:
+            continue
+        reading = _scheduled_reading(now, last_load)
+        if previous is not None:
+            alerts = detect_freshness_anomalies(
+                TABLE, reading, previous, history=history[-35 * 24:], now=now
+            )
+            if hour >= 28 * 24:
+                assert alerts == [], now
+        history.append(reading)
+        previous = reading
+
+
+def test_stalled_hourly_load_alerts_against_the_same_hour_of_week():
+    now = MONDAY + timedelta(days=35, hours=10, minutes=30)
+    history = [
+        _scheduled_reading(
+            now + timedelta(hours=hour) - timedelta(weeks=week),
+            now + timedelta(hours=hour) - timedelta(weeks=week, minutes=30),
+        )
+        for week in range(1, 5)
+        for hour in range(4)
+    ]
+    last_load = now - timedelta(minutes=90)
+    previous = _scheduled_reading(now - timedelta(hours=1), last_load)
+    severities = []
+    for hours in range(1, 5):
+        at = now + timedelta(hours=hours - 1)
+        current = _scheduled_reading(at, last_load)
+        alerts = detect_freshness_anomalies(TABLE, current, previous, history=history, now=at)
+        severities.append(alerts[0]["severity"].value if alerts else None)
+        previous = current
+    assert severities == [None, "WARNING", "WARNING", "CRITICAL"]
+
+
+def test_history_from_other_sources_and_repeated_loads_is_not_a_schedule():
+    now = MONDAY + timedelta(days=35, hours=10, minutes=30)
+    old_load = now - timedelta(weeks=5, minutes=30)
+    history = [_scheduled_reading(now - timedelta(weeks=w), old_load) for w in range(1, 5)]
+    current = _scheduled_reading(now, now - timedelta(hours=4))
+    previous = _scheduled_reading(now - timedelta(hours=1), now - timedelta(hours=5))
+    assert detect_freshness_anomalies(TABLE, current, previous, history=history, now=now) == []
+    for entry in history:
+        entry[FRESHNESS_SOURCE] = "column"
+        entry[FRESHNESS_COLUMN] = "updated_at"
+    assert detect_freshness_anomalies(TABLE, current, previous, history=history, now=now) == []
+
+def test_weekday_daily_schedule_detects_first_missed_load():
+    now = MONDAY + timedelta(days=37, hours=8)
+    history = []
+    for day in range(7, 35):
+        at = MONDAY + timedelta(days=day, hours=8)
+        last_day = day
+        while last_day % 7 >= 5:
+            last_day -= 1
+        load = MONDAY + timedelta(days=last_day, hours=6)
+        history.append(_scheduled_reading(at, load))
+    previous = _scheduled_reading(now - timedelta(days=1), now - timedelta(days=1, hours=2))
+    current = _scheduled_reading(now, now - timedelta(days=1, hours=2))
+    alerts = detect_freshness_anomalies(TABLE, current, previous, history=history, now=now)
+    assert alerts[0]["severity"].value == "CRITICAL"
