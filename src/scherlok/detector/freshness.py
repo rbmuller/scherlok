@@ -14,7 +14,9 @@ from scherlok.profiler.freshness import (
 # If hours_since_update doubles vs stored profile, something may be wrong
 FRESHNESS_WARNING_MULTIPLIER = 2.0
 FRESHNESS_CRITICAL_MULTIPLIER = 4.0
-# Minimum hours to consider stale (avoids false positives on small tables)
+# Floor for the expected age: a table whose usual age is under an hour
+# must still reach 2h/4h before alerting, but a missed load is compared
+# against this floor instead of skipping the check entirely.
 FRESHNESS_MIN_HOURS = 1.0
 
 
@@ -42,25 +44,30 @@ def detect_freshness_anomalies(
     if (source, column) != _source(stored_profile):
         return anomalies
 
-    if stored_hours < FRESHNESS_MIN_HOURS:
-        return anomalies
-
-    ratio = current_hours / stored_hours if stored_hours > 0 else 0
+    expected_hours = max(stored_hours, FRESHNESS_MIN_HOURS)
+    ratio = current_hours / expected_hours
     basis = f"; based on {column}" if source == SOURCE_COLUMN else ""
+    if stored_hours < FRESHNESS_MIN_HOURS:
+        expectation = (
+            f"usual age ~{stored_hours:.1f}h; "
+            f"{ratio:.1f}x the {FRESHNESS_MIN_HOURS:.1f}h minimum"
+        )
+    else:
+        expectation = f"expected ~{stored_hours:.1f}h, {ratio:.1f}x overdue"
 
     if ratio >= FRESHNESS_CRITICAL_MULTIPLIER:
         anomaly_type = FRESHNESS_CRITICAL
         severity = Severity.CRITICAL
         message = (
             f"Table has not been updated for {current_hours:.1f}h "
-            f"(expected ~{stored_hours:.1f}h, {ratio:.1f}x overdue{basis})"
+            f"({expectation}{basis})"
         )
     elif ratio >= FRESHNESS_WARNING_MULTIPLIER:
         anomaly_type = FRESHNESS_STALE
         severity = Severity.WARNING
         message = (
             f"Table update delayed: {current_hours:.1f}h since last update "
-            f"(expected ~{stored_hours:.1f}h, {ratio:.1f}x overdue{basis})"
+            f"({expectation}{basis})"
         )
     else:
         return anomalies

@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Learning after `scherlok accept`** — volume, column and increment checks now learn from the accepted reading onward. Older profiles stay in history. With baselines locked, checks use fixed thresholds against the last approval. After accepting a large catch-up load, the next regular increment can trigger one volume warning ([#177](https://github.com/rbmuller/scherlok/issues/177)).
+- **Freshness for tables whose usual age is under an hour** — the check was skipped whenever the stored age was below `FRESHNESS_MIN_HOURS`, so a daily table checked right after its load never alerted on a missed load. The minimum is now a floor for the expected age: such a table alerts at 2h (WARNING) and 4h (CRITICAL), and the message still shows the age that was really stored. ([#174](https://github.com/rbmuller/scherlok/issues/174))
 - **The dashboard logo in an installed Scherlok** — `scherlok dashboard` read its logo from the repository's `assets/` folder, which a `pip install` doesn't have, so the report showed no logo outside a clone. The icon now ships inside the package.
 
 ## [1.5.0] — 2026-11-12
