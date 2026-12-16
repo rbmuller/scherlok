@@ -336,6 +336,21 @@ def test_the_store_refuses_an_approval_without_a_reason(tmp_path):
         store.save_approval({**_approval(), "reason": "  "})
 
 
+def test_latest_approval_time_is_per_table_and_connection(tmp_path):
+    path = tmp_path / STORE_FILENAME
+    store = ProfileStore(db_path=path, scope=SCOPE)
+    assert store.latest_approval_time(TABLE) is None
+    latest = "2025-02-01T00:00:00+00:00"
+    later = "2025-03-01T00:00:00+00:00"
+    store.save_approval({**_approval(), "approved_at": latest})
+    store.save_approval({**_approval(), "approved_at": "2025-01-01T00:00:00+00:00"})
+    store.save_approval({**_approval(table=NEW_TABLE), "approved_at": later})
+    store.save_approval({**_approval(scope=OTHER_SCOPE), "approved_at": later})
+
+    assert store.latest_approval_time(TABLE) == latest
+    store.close()
+
+
 def test_approvals_are_kept_per_connection(tmp_path):
     path = tmp_path / STORE_FILENAME
     for scope in (SCOPE, OTHER_SCOPE):
@@ -424,6 +439,28 @@ def test_locked_watch_ci_and_check_compare_without_saving_profiles(
     assert [r.exit_code for r in first_sighting] == [0, 0, 0]
     assert _count(isolated_scherlok_dir, "profiles") == 0  # not even the first baseline
     assert _count(isolated_scherlok_dir, "runs") == 3  # runs are still recorded
+
+
+@needs_duckdb
+def test_locked_watch_uses_the_latest_acceptance_after_six_approvals(
+    warehouse, isolated_scherlok_dir, monkeypatch
+):
+    monkeypatch.setenv(ENV_BASELINE_LOCKED, LOCKED)
+    for rows in (1000, 990, 980, 970, 960, 400):
+        _keep_rows(warehouse, rows)
+        accepted = _accept("--yes")
+        assert accepted.exit_code == 0, accepted.output
+
+    # 300 is a 25% drop from the last approval, but a critical drop from the median.
+    _keep_rows(warehouse, 300)
+    watched = _invoke("watch")
+
+    assert watched.exit_code == 0, watched.output
+    history = _store(isolated_scherlok_dir).get_anomaly_history()
+    [drop] = [a for a in history if a["type"] == VOLUME_DROP]
+    assert drop["baseline"] == 400
+    assert drop["severity"] == "WARNING"
+    assert _learned_rows(isolated_scherlok_dir) == 400
 
 
 @needs_duckdb

@@ -84,6 +84,28 @@ def test_connect_failure_sets_last_error(tmp_path):
     assert c.last_error
 
 
+LOCK_HINT = "database is locked — close other DuckDB connections and retry"
+PATH_HINT = "database path does not exist — check the path in your connection string"
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("IO Error: Permission denied", "permission denied — check database file permissions"),
+        ("IO Error: Could not acquire database lock", LOCK_HINT),
+        ("IO Error: Conflicting lock is held by another process", LOCK_HINT),
+        ("IO Error: No such file or directory", PATH_HINT),
+        ("IO Error: Directory does not exist", PATH_HINT),
+        ("  Unexpected error\ninternal details", "Unexpected error"),
+        ("  \n", "unknown error"),
+    ],
+)
+def test_classify_error(message, expected):
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    assert DuckDBConnector._classify_error(message) == expected
+
+
 def test_list_tables(connector):
     connector._conn.execute("CREATE TABLE users (id INTEGER)")
     connector._conn.execute("CREATE TABLE orders (id INTEGER)")

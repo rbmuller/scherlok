@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -178,3 +179,68 @@ def test_help_lists_demo():
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     assert "demo" in result.output
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("volume", "volume_drop"),
+        ("nulls", "null_rate_change"),
+        ("cardinality", "cardinality_change"),
+        ("schema", "column_removed"),
+    ],
+)
+def test_demo_single_scenario(scenario, expected, fake_home):
+    result = runner.invoke(app, ["demo", "--scenario", scenario, "--output", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert [a["type"] for a in json.loads(result.stdout)["anomalies"]] == [expected]
+
+
+def test_demo_combines_flags_and_comma_lists_without_repeating_mutations(fake_home):
+    result = runner.invoke(
+        app, ["demo", "--scenario", "schema, volume", "--scenario", "schema"]
+    )
+
+    assert result.exit_code == 0, result.output
+    deploy = result.output.split("[3/4]")[1].split("[4/4]")[0]
+    assert "orders:" in deploy and "products:" in deploy
+    assert "users:" not in deploy
+    assert "2 anomalies" in result.output
+
+
+@pytest.mark.parametrize(
+    ("scenario", "shown", "absent"),
+    [("nulls", "nulled e-mails", "free-text plans"), ("cardinality", "free-text plans", "e-mails")],
+)
+def test_demo_describes_only_the_selected_users_mutation(scenario, shown, absent, fake_home):
+    result = runner.invoke(app, ["demo", "--scenario", scenario])
+
+    assert result.exit_code == 0, result.output
+    deploy = result.output.split("[3/4]")[1].split("[4/4]")[0]
+    assert "1 anomaly" in result.output
+    assert shown in deploy and absent not in deploy
+    assert "orders:" not in deploy and "products:" not in deploy
+    if scenario == "nulls":
+        assert "--fail-on warning" in result.output
+
+
+def test_demo_explicit_all_matches_default(fake_home):
+    def output(*args):
+        result = runner.invoke(app, ["demo", *args])
+        assert result.exit_code == 0, result.output
+        return re.sub(r"in \d+\.\d+s\.", "in <time>.", result.output)
+
+    assert output("--scenario", "all") == output()
+
+
+@pytest.mark.parametrize("value", ["unknown", "all,unknown", "volume,", "[/red]"])
+def test_demo_invalid_scenario_fails_before_seeding(value, tmp_path, fake_home):
+    directory = tmp_path / "unused"
+    result = runner.invoke(app, ["demo", "--scenario", value, "--dir", str(directory)])
+
+    assert result.exit_code == 1
+    assert len(result.output.splitlines()) == 1
+    assert f"Invalid --scenario {value.split(',')[-1]!r}" in result.output
+    assert "volume, nulls, cardinality, schema, all" in result.output
+    assert not directory.exists()

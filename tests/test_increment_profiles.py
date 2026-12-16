@@ -331,6 +331,41 @@ def test_accepting_a_critical_increment_does_not_save_a_pending_finding(tmp_path
     assert store.get_latest_profile("orders", "increment")["row_count"] == 100
     assert store.get_latest_profile("orders", "increment_pending:updated_at") is None
 
+    _append(connector, next_id + 100, 100, latest + timedelta(seconds=7), 0)
+    following, _ = inspect_table(connector, store, "orders")
+    assert not any(a.get("metric") == METRIC_INCREMENT_ROW_COUNT for a in following)
+
+
+@requires_duckdb
+def test_accepted_catch_up_load_warns_only_on_the_first_normal_increment(tmp_path):
+    from scherlok.approvals import accept_baseline, propose_baseline
+
+    connector, store, latest = _setup(tmp_path)
+    next_id = 100_000
+    for index, rows in enumerate([990, 1010, 1000, 1020, 980], start=1):
+        _append(connector, next_id, rows, latest + timedelta(seconds=index), 0)
+        next_id += rows
+        profile_and_detect(connector, store, "orders")
+
+    usual = 1000
+    catch_up = 50 * usual
+    _append(connector, next_id, catch_up, latest + timedelta(seconds=6), 0)
+    proposal = propose_baseline(connector, store, "orders")
+    approval = proposal.approval(scope=store.scope, approved_by="test", reason="catch-up load")
+    accept_baseline(store, proposal, approval)
+
+    next_id += catch_up
+    _append(connector, next_id, usual, latest + timedelta(seconds=7), 0)
+    first, _ = profile_and_detect(connector, store, "orders")
+    [drop] = [a for a in first if a.get("metric") == METRIC_INCREMENT_ROW_COUNT]
+    assert drop["baseline"] == catch_up
+    assert drop["current"] == usual
+    assert drop["severity"] == Severity.WARNING
+
+    _append(connector, next_id + usual, usual, latest + timedelta(seconds=8), 0)
+    second, _ = profile_and_detect(connector, store, "orders")
+    assert second == []
+
 
 @requires_duckdb
 def test_increment_null_rate_detects_new_nulls_hidden_by_cumulative_profile(tmp_path):
