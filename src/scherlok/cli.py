@@ -2188,7 +2188,7 @@ def dashboard(
     display_name = project_name or _project_name_from_connection(conn_str)
 
     from scherlok.config import PROFILES_DB
-    with sync_context(cfg.get_store(), PROFILES_DB):
+    with sync_context(cfg.get_store(), PROFILES_DB, upload_on_exit=False):
         store = _open_store(conn_str)
         try:
             html = render_dashboard(
