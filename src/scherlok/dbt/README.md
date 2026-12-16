@@ -170,3 +170,8 @@ Leaf marts (no descendants) get no suffix.
 - No support for adapter-specific Jinja in `profiles.yml` beyond `env_var`.
 
 If you hit one of these, please open an issue.
+
+## Production test audit
+
+See the [dbt audit guide](../../website/dbt-audit.md) for reporting tests
+that production selectors omit.

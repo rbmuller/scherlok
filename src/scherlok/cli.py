@@ -2702,5 +2702,44 @@ def version() -> None:
     console.print(f"scherlok [bold]{__version__}[/bold]")
 
 
+
+@app.command(name="dbt-audit")
+def dbt_audit(
+    project_dir: str = typer.Option(".", "--project-dir"),
+    select: list[str] = typer.Option(
+        ..., "--select", help="Production selector; repeat for each job."
+    ),
+    fail_on: bool = typer.Option(False, "--fail-on", help="Exit 1 for unselected error tests."),
+    output: str = typer.Option("text", "--output"),
+) -> None:
+    """Audit which manifest tests the production selectors run."""
+    from scherlok.dbt.audit import audit_tests, fails_audit, selected_tests
+    from scherlok.dbt.manifest import load_manifest
+
+    if output not in ("text", "json"):
+        typer.echo("Use --output text or json.", err=True)
+        raise typer.Exit(1)
+    try:
+        selected = selected_tests(project_dir, select)
+        manifest = load_manifest(project_dir)
+        report = audit_tests(manifest, selected)
+    except (OSError, ValueError) as exc:
+        if output == "json":
+            typer.echo(json.dumps({"error": str(exc)}))
+        else:
+            typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if output == "json":
+        typer.echo(json.dumps(report))
+    else:
+        typer.echo("Tests not selected:")
+        for test in report["unselected_tests"]:
+            typer.echo(f"  {test['severity']} {test['unique_id']} ({', '.join(test['tags'])})")
+        typer.echo("Models without selected tests (exposed first):")
+        for model in report["uncovered_models"]:
+            typer.echo(f"  {model}")
+    if fail_on and fails_audit(report):
+        raise typer.Exit(1)
+
 if __name__ == "__main__":
     app()
