@@ -21,11 +21,16 @@ from rich.console import Console
 
 from scherlok.alerter.console import print_anomalies
 from scherlok.demo.seed import (
+    ALL_SCENARIOS,
+    CARDINALITY,
     DATABASE_FILENAME,
     DROPPED_COLUMN,
+    NULLS,
+    SCHEMA,
     TABLE_ORDERS,
     TABLE_PRODUCTS,
     TABLE_USERS,
+    VOLUME,
     apply_bad_deploy,
     database_url,
     seed_database,
@@ -50,11 +55,6 @@ STEP_WATCH = "[4/4] [cyan]scherlok watch[/cyan] — comparing against the baseli
 BASELINE_NOTE = (
     "      Baseline saved. Nothing fires on a first run: "
     "there is nothing to compare against yet."
-)
-DEPLOY_NOTES = (
-    f"      · {TABLE_ORDERS}: the loader stopped after 40% of the nightly batch",
-    f"      · {TABLE_USERS}: a migration nulled e-mails and wrote free-text plans",
-    f"      · {TABLE_PRODUCTS}: someone dropped the `{DROPPED_COLUMN}` column",
 )
 CI_NOTE = "In CI, [cyan]scherlok ci[/cyan] would exit 1 here and block the deploy."
 NEXT_STEPS = (
@@ -123,10 +123,27 @@ def _print_rows(console: Console, rows: dict[str, int], columns: dict[str, int])
         )
 
 
+def _deploy_notes(scenarios: frozenset[str]) -> list[str]:
+    notes = []
+    if VOLUME in scenarios:
+        notes.append(f"      · {TABLE_ORDERS}: the loader stopped after 40% of the nightly batch")
+    changes = []
+    if NULLS in scenarios:
+        changes.append("nulled e-mails")
+    if CARDINALITY in scenarios:
+        changes.append("wrote free-text plans")
+    if changes:
+        notes.append(f"      · {TABLE_USERS}: a migration {' and '.join(changes)}")
+    if SCHEMA in scenarios:
+        notes.append(f"      · {TABLE_PRODUCTS}: someone dropped the `{DROPPED_COLUMN}` column")
+    return notes
+
+
 def run_demo(
     directory: Path | None = None,
     keep: bool = False,
     console: Console | None = None,
+    scenarios: frozenset[str] = ALL_SCENARIOS,
 ) -> DemoResult:
     """Run the four-act demo. A ``console`` renders the narrative; ``None`` is silent.
 
@@ -165,8 +182,8 @@ def run_demo(
         connector.close()
 
         say(STEP_DEPLOY)
-        apply_bad_deploy(database)
-        for note in DEPLOY_NOTES:
+        apply_bad_deploy(database, scenarios)
+        for note in _deploy_notes(scenarios):
             say(note)
 
         say(STEP_WATCH)
@@ -189,11 +206,15 @@ def run_demo(
     if console is not None:
         print_anomalies(anomalies)
         counts = result.severity_counts()
+        label = "anomaly" if len(anomalies) == 1 else "anomalies"
         say(
-            f"{len(anomalies)} anomalies ({counts[Severity.CRITICAL.value]} critical, "
+            f"{len(anomalies)} {label} ({counts[Severity.CRITICAL.value]} critical, "
             f"{counts[Severity.WARNING.value]} warning) in {result.elapsed_seconds:.1f}s."
         )
-        say(CI_NOTE)
+        if counts[Severity.CRITICAL.value]:
+            say(CI_NOTE)
+        elif counts[Severity.WARNING.value]:
+            say("In CI, use [cyan]scherlok ci --fail-on warning[/cyan] to block this deploy.")
         for line in NEXT_STEPS:
             say(line)
         say("")
