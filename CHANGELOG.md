@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **New logo** — a lens with a red dot inside, the anomaly found, replaces the watercolor detective at the top of the README, in the docs header and favicon, and in the HTML dashboard. One file, `website/assets/scherlok-icon.svg`, serves the README and the docs, and the dashboard ships an identical copy. The docs take the logo's colours: a near-black header and teal links, in light and dark mode.
 
 ### Fixed
+- **DuckDB file URLs on Windows** — drive-letter paths now work in the connector, dbt profiles, and demo. Generated paths are URL-encoded so filenames containing `#` are preserved.
 - **The dashboard logo in an installed Scherlok** — `scherlok dashboard` read its logo from the repository's `assets/` folder, which a `pip install` doesn't have, so the report showed no logo outside a clone. The icon now ships inside the package.
 
 ## [1.5.0] — 2026-11-12

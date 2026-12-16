@@ -1,6 +1,7 @@
 """Tests for DuckDBConnector using a real in-memory DuckDB database."""
 
 import importlib.util
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -56,6 +57,46 @@ def test_database_path_supported_forms():
     }
     for connection_string, path in cases.items():
         assert DuckDBConnector(connection_string)._database_path() == path
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        r"duckdb:///C:\data\file.duckdb",
+        "duckdb:///C%3A/data/file.duckdb",
+        r"duckdb://C:\data\file.duckdb",
+        "duckdb://C:/data/file.duckdb",
+    ],
+)
+def test_database_path_accepts_windows_drive_urls(url):
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    path = DuckDBConnector(url)._database_path()
+    assert PureWindowsPath(path) == PureWindowsPath("C:/data/file.duckdb")
+
+
+def test_dbt_uses_shared_builder_for_windows_path(monkeypatch):
+    from scherlok.connectors.duckdb_url import duckdb_database_path, duckdb_file_url
+    from scherlok.dbt import profiles
+
+    path = PureWindowsPath("C:/data #1/warehouse.duckdb")
+    monkeypatch.setattr(profiles, "Path", PureWindowsPath)
+    url = profiles._duckdb_connection_string({"path": str(path)}, path.parent)
+    assert url == duckdb_file_url(path)
+    assert url == "duckdb:///C%3A/data%20%231/warehouse.duckdb"
+    assert PureWindowsPath(duckdb_database_path(url)) == path
+
+
+def test_demo_url_preserves_filename_with_url_delimiters(tmp_path):
+    from scherlok.connectors.duckdb import DuckDBConnector
+    from scherlok.demo.seed import database_url
+
+    database = tmp_path / "sample #1+.duckdb"
+    connector = DuckDBConnector(database_url(database))
+    assert Path(connector._database_path()).resolve() == database.resolve()
+    assert connector.connect() is True
+    connector.close()
+    assert database.is_file()
 
 
 def test_two_slash_relative_url_raises():

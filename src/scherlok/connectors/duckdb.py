@@ -3,7 +3,6 @@
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 try:
     import duckdb
@@ -27,6 +26,7 @@ from scherlok.connectors.base import (
     RelationNamespace,
     quote_ansi_identifier,
 )
+from scherlok.connectors.duckdb_url import duckdb_database_path
 
 # The only schema `list_tables` reads.
 MAIN_SCHEMA = "main"
@@ -78,15 +78,7 @@ class DuckDBConnector(BaseConnector):
 
     def _database_path(self) -> str:
         """Return the DuckDB database path from a duckdb:// connection string."""
-        parsed = urlparse(self.connection_string)
-        if parsed.netloc == ":memory:" or parsed.path == "/:memory:":
-            return ":memory:"
-        if parsed.scheme == "duckdb" and parsed.netloc:
-            raise ValueError(
-                f"Invalid duckdb URL: {self.connection_string!r}. "
-                "Use 'duckdb:///path/to/file.db' or 'duckdb:///:memory:'."
-            )
-        return unquote(parsed.path)
+        return duckdb_database_path(self.connection_string)
 
     @staticmethod
     def _classify_error(message: str) -> str:
