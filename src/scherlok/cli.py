@@ -2590,7 +2590,10 @@ def _demo_scenarios(values: list[str]) -> frozenset[str]:
         for part in value.split(","):
             name = part.strip().lower()
             if name != SCENARIO_ALL and name not in ALL_SCENARIOS:
-                typer.echo(f"Invalid --scenario {name!r}. Use {SCENARIO_CHOICES}.", err=True)
+                out_error(
+                    f"[red]Invalid --scenario {rich_escape(repr(name))}. "
+                    f"Use {SCENARIO_CHOICES}.[/red]"
+                )
                 raise typer.Exit(code=1)
             selected.add(name)
     return ALL_SCENARIOS if not selected or SCENARIO_ALL in selected else frozenset(selected)

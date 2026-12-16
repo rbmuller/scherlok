@@ -234,12 +234,13 @@ def test_demo_explicit_all_matches_default(fake_home):
     assert output("--scenario", "all") == output()
 
 
-@pytest.mark.parametrize("value", ["unknown", "all,unknown", "volume,"])
+@pytest.mark.parametrize("value", ["unknown", "all,unknown", "volume,", "[/red]"])
 def test_demo_invalid_scenario_fails_before_seeding(value, tmp_path, fake_home):
     directory = tmp_path / "unused"
     result = runner.invoke(app, ["demo", "--scenario", value, "--dir", str(directory)])
 
     assert result.exit_code == 1
     assert len(result.output.splitlines()) == 1
+    assert f"Invalid --scenario {value.split(',')[-1]!r}" in result.output
     assert "volume, nulls, cardinality, schema, all" in result.output
     assert not directory.exists()

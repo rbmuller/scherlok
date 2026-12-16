@@ -199,15 +199,15 @@ def _drop_column(conn) -> None:
     conn.execute(f"ALTER TABLE {TABLE_PRODUCTS} DROP COLUMN {DROPPED_COLUMN}")
 
 
-VOLUME = "volume"
-NULLS = "nulls"
-CARDINALITY = "cardinality"
-SCHEMA = "schema"
+SCENARIO_VOLUME = "volume"
+SCENARIO_NULLS = "nulls"
+SCENARIO_CARDINALITY = "cardinality"
+SCENARIO_SCHEMA = "schema"
 _MUTATIONS = {
-    VOLUME: _drop_orders,
-    NULLS: _null_emails,
-    CARDINALITY: _rewrite_plans,
-    SCHEMA: _drop_column,
+    SCENARIO_VOLUME: _drop_orders,
+    SCENARIO_NULLS: _null_emails,
+    SCENARIO_CARDINALITY: _rewrite_plans,
+    SCENARIO_SCHEMA: _drop_column,
 }
 ALL_SCENARIOS = frozenset(_MUTATIONS)
 SCENARIO_ALL = "all"

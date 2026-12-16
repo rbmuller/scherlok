@@ -480,7 +480,7 @@ scherlok config --store <url>   Set remote storage
 scherlok config --theme auto|dark|light  Set the default dashboard theme
 scherlok config --baseline-locked  Only `accept` writes baselines (--no-baseline-locked to undo)
 scherlok config --output json   Is a connection configured (never printed), the store, the lock, the theme
-scherlok demo [--keep] [--output json]  Self-contained demo on a sample DuckDB (no database needed)
+scherlok demo [--scenario NAME] [--keep] [--output json]  Self-contained demo on a sample DuckDB (no database needed)
 scherlok version                Show version
 ```
 

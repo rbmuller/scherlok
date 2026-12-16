@@ -22,15 +22,15 @@ from rich.console import Console
 from scherlok.alerter.console import print_anomalies
 from scherlok.demo.seed import (
     ALL_SCENARIOS,
-    CARDINALITY,
     DATABASE_FILENAME,
     DROPPED_COLUMN,
-    NULLS,
-    SCHEMA,
+    SCENARIO_CARDINALITY,
+    SCENARIO_NULLS,
+    SCENARIO_SCHEMA,
+    SCENARIO_VOLUME,
     TABLE_ORDERS,
     TABLE_PRODUCTS,
     TABLE_USERS,
-    VOLUME,
     apply_bad_deploy,
     database_url,
     seed_database,
@@ -57,6 +57,7 @@ BASELINE_NOTE = (
     "there is nothing to compare against yet."
 )
 CI_NOTE = "In CI, [cyan]scherlok ci[/cyan] would exit 1 here and block the deploy."
+CI_WARNING_NOTE = "In CI, use [cyan]scherlok ci --fail-on warning[/cyan] to block this deploy."
 NEXT_STEPS = (
     "",
     "[bold]Next: point it at your own database[/bold]",
@@ -125,16 +126,16 @@ def _print_rows(console: Console, rows: dict[str, int], columns: dict[str, int])
 
 def _deploy_notes(scenarios: frozenset[str]) -> list[str]:
     notes = []
-    if VOLUME in scenarios:
+    if SCENARIO_VOLUME in scenarios:
         notes.append(f"      · {TABLE_ORDERS}: the loader stopped after 40% of the nightly batch")
     changes = []
-    if NULLS in scenarios:
+    if SCENARIO_NULLS in scenarios:
         changes.append("nulled e-mails")
-    if CARDINALITY in scenarios:
+    if SCENARIO_CARDINALITY in scenarios:
         changes.append("wrote free-text plans")
     if changes:
         notes.append(f"      · {TABLE_USERS}: a migration {' and '.join(changes)}")
-    if SCHEMA in scenarios:
+    if SCENARIO_SCHEMA in scenarios:
         notes.append(f"      · {TABLE_PRODUCTS}: someone dropped the `{DROPPED_COLUMN}` column")
     return notes
 
@@ -214,7 +215,7 @@ def run_demo(
         if counts[Severity.CRITICAL.value]:
             say(CI_NOTE)
         elif counts[Severity.WARNING.value]:
-            say("In CI, use [cyan]scherlok ci --fail-on warning[/cyan] to block this deploy.")
+            say(CI_WARNING_NOTE)
         for line in NEXT_STEPS:
             say(line)
         say("")
