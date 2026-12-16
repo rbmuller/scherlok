@@ -336,6 +336,21 @@ def test_the_store_refuses_an_approval_without_a_reason(tmp_path):
         store.save_approval({**_approval(), "reason": "  "})
 
 
+def test_latest_approval_time_is_per_table_and_connection(tmp_path):
+    path = tmp_path / STORE_FILENAME
+    store = ProfileStore(db_path=path, scope=SCOPE)
+    assert store.latest_approval_time(TABLE) is None
+    latest = "2025-02-01T00:00:00+00:00"
+    later = "2025-03-01T00:00:00+00:00"
+    store.save_approval({**_approval(), "approved_at": latest})
+    store.save_approval({**_approval(), "approved_at": "2025-01-01T00:00:00+00:00"})
+    store.save_approval({**_approval(table=NEW_TABLE), "approved_at": later})
+    store.save_approval({**_approval(scope=OTHER_SCOPE), "approved_at": later})
+
+    assert store.latest_approval_time(TABLE) == latest
+    store.close()
+
+
 def test_approvals_are_kept_per_connection(tmp_path):
     path = tmp_path / STORE_FILENAME
     for scope in (SCOPE, OTHER_SCOPE):

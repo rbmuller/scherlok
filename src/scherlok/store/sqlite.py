@@ -363,8 +363,9 @@ class ProfileStore:
         days: int | None = 30,
         *,
         limit: int | None = None,
+        since: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Get historical profiles, optionally bounded to the latest rows."""
+        """Get historical profiles, including any at the ISO timestamp ``since``."""
         query = (
             "SELECT data, created_at FROM profiles "
             f"WHERE table_name = ? AND profile_type = ? AND {SCOPE_FILTER_SQL}"
@@ -374,6 +375,9 @@ class ProfileStore:
             cutoff = datetime.now(timezone.utc).isoformat()
             query += " AND created_at >= datetime(?, '-' || ? || ' days')"
             params.extend([cutoff, days])
+        if since is not None:
+            query += " AND created_at >= ?"
+            params.append(since)
         query += " ORDER BY created_at DESC"
         if limit is not None:
             query += " LIMIT ?"
@@ -490,6 +494,15 @@ class ProfileStore:
             [row[column] for column in APPROVAL_COLUMNS],
         )
         self._conn.commit()
+
+    def latest_approval_time(self, table_name: str) -> str | None:
+        """Start learning at the latest acceptance for this table and connection."""
+        row = self._conn.execute(
+            f"SELECT MAX(approved_at) FROM {APPROVALS_TABLE} "
+            f"WHERE table_name = ? AND {SCOPE_COLUMN} IS ?",
+            (table_name, self._scope),
+        ).fetchone()
+        return row[0]
 
     def get_approvals(self, days: int = 30) -> list[dict[str, Any]]:
         """Approvals of the last N days, newest first, as save_approval took them."""

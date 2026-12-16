@@ -331,6 +331,10 @@ def test_accepting_a_critical_increment_does_not_save_a_pending_finding(tmp_path
     assert store.get_latest_profile("orders", "increment")["row_count"] == 100
     assert store.get_latest_profile("orders", "increment_pending:updated_at") is None
 
+    _append(connector, next_id + 100, 100, latest + timedelta(seconds=7), 0)
+    following, _ = inspect_table(connector, store, "orders")
+    assert not any(a.get("metric") == METRIC_INCREMENT_ROW_COUNT for a in following)
+
 
 @requires_duckdb
 def test_increment_null_rate_detects_new_nulls_hidden_by_cumulative_profile(tmp_path):
