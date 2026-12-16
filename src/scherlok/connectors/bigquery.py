@@ -3,11 +3,11 @@
 import re
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 from scherlok.connectors.base import (
-    INCREMENT_UNTIL_PARAMETER_NAME,
-    INCREMENT_WATERMARK_PARAMETER_NAME,
+    PARAMETER_NAME,
     STAT_DISTINCT_COUNT,
     STAT_DISTINCT_COUNT_ALIAS,
     STAT_INVALID_NUMERIC_COUNT,
@@ -31,6 +31,7 @@ _SINGLE_QUOTE = "'"
 
 # Metadata of the connection's dataset, read by `get_columns` and `get_last_modified`.
 _COLUMNS_VIEW = "INFORMATION_SCHEMA.COLUMNS"
+_COLUMN_NAME_FIELD = "column_name"
 _TABLES_METADATA = "__TABLES__"
 NUMERIC_DATA_TYPES = {"INT64", "FLOAT64", "NUMERIC", "BIGNUMERIC"}
 NON_GROUPABLE_DISTINCT_TYPES = {"GEOGRAPHY", "JSON"}
@@ -256,16 +257,17 @@ class BigQueryConnector(BaseConnector):
     def _fetch_one(
         self, sql: str, parameters: Sequence[Any] | None = None
     ) -> dict[str, Any]:
-        """Run ``sql`` and return its single row keyed by column alias."""
-        if parameters is not None and len(parameters) not in (1, 2):
-            raise ValueError("BigQuery increment queries require one or two watermark parameters.")
-        names = (INCREMENT_WATERMARK_PARAMETER_NAME, INCREMENT_UNTIL_PARAMETER_NAME)
-        query_parameters = None if parameters is None else [
-            (name, _bigquery_parameter_type(value), value)
-            for name, value in zip(names, parameters)
-        ]
-        if query_parameters is None:
+        """Run ``sql`` and return its single row keyed by column alias.
+
+        ``parameters`` are bound by position to the names `_parameter_placeholder`
+        gives them, each with the BigQuery type of its Python value.
+        """
+        if parameters is None:
             return self._query(sql)[0]
+        query_parameters = [
+            (PARAMETER_NAME.format(index), _bigquery_parameter_type(value), value)
+            for index, value in enumerate(parameters)
+        ]
         return self._query(sql, query_parameters)[0]
 
     def namespace(self) -> RelationNamespace:
@@ -536,9 +538,20 @@ class BigQueryConnector(BaseConnector):
 
         return result
 
-    def _parameter_placeholder(self, *, upper: bool = False) -> str:
-        name = INCREMENT_UNTIL_PARAMETER_NAME if upper else INCREMENT_WATERMARK_PARAMETER_NAME
-        return f"@{name}"
+    def _parameter_placeholder(self, index: int = 0) -> str:
+        return f"@{PARAMETER_NAME.format(index)}"
+
+    def _column_lookup(self, table: str, column: str) -> tuple[str, str, str, str]:
+        """The columns view of the table's own dataset."""
+        project, dataset, name = self._table_name_parts(table)
+        view = f"{self._quote_name_parts((project, dataset))}{TABLE_NAME_SEPARATOR}{_COLUMNS_VIEW}"
+        return view, dataset, name, column
+
+    def _catalog_match(self, field: str, placeholder: str) -> str:
+        """Column names resolve without regard to case in BigQuery; tables and datasets don't."""
+        if field == _COLUMN_NAME_FIELD:
+            return f"LOWER({field}) = LOWER({placeholder})"
+        return super()._catalog_match(field, placeholder)
 
     def _increment_watermark_parameter(
         self, watermark: date | datetime | str, data_type: object
@@ -569,8 +582,17 @@ class BigQueryConnector(BaseConnector):
 
 
 def _bigquery_parameter_type(value: object) -> str:
+    """The BigQuery type a bound Python value is sent as."""
     if isinstance(value, datetime):
         return "TIMESTAMP" if value.tzinfo is not None else "DATETIME"
     if isinstance(value, date):
         return "DATE"
-    raise TypeError(f"Unsupported increment watermark type: {type(value).__name__}")
+    if isinstance(value, bool):
+        raise TypeError("Unsupported query parameter type: bool")
+    if isinstance(value, int):
+        return "INT64"
+    if isinstance(value, Decimal):
+        return "NUMERIC"
+    if isinstance(value, str):
+        return "STRING"
+    raise TypeError(f"Unsupported query parameter type: {type(value).__name__}")

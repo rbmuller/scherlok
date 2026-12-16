@@ -196,7 +196,7 @@ scherlok reconcile --source raw.orders --target mart.orders \
   --key order_id --sum amount --tolerance 0.001
 ```
 
-It reports `row_count_mismatch`, `duplicate_keys` (a key repeated in the target: join fan-out), `missing_keys`, `extra_keys` and `sum_mismatch` (totals apart by more than the absolute `--tolerance`), all CRITICAL, with `--output json` for CI. It needs no baseline and saves nothing, and it reports counts and totals only, never a key value. On BigQuery and Snowflake every run scans both tables in full. 📖 [Reconcile guide →](https://rbmuller.github.io/scherlok/reconcile/)
+It reports `row_count_mismatch`, `duplicate_keys` (a key repeated in the target: join fan-out), `missing_keys`, `extra_keys` and `sum_mismatch` (totals apart by more than the absolute `--tolerance`), all CRITICAL, with `--output json` for CI. It needs no baseline and saves nothing, and it reports counts and totals only, never a key value. On BigQuery and Snowflake every run scans both tables in full, unless `--window-column day --since 2026-12-15 --until 2026-12-16` limits it to a range of rows. 📖 [Reconcile guide →](https://rbmuller.github.io/scherlok/reconcile/)
 
 ## Accepting a change
 
@@ -468,7 +468,7 @@ scherlok investigate [--table T]  Profile the monitored tables (learn patterns)
 scherlok watch [--table T] [-w <url>] [-e <email>]  Detect anomalies and alert
 scherlok ci <url> [--table T] [opts]  All-in-one CI/CD command (connect + watch + exit code)
 scherlok verify [--table T] [--dbt-project DIR] [--fail-on L] [--output json] [--record PATH] [--against SCOPE] [--ignore volume]  Read-only gate: compare, keep the baseline
-scherlok reconcile --source S --target T [--key K] [--sum C] [--tolerance X] [--output json]  Check an output table against its input
+scherlok reconcile --source S --target T [--key K] [--sum C] [--tolerance X] [--window-column W --since A [--until B]] [--output json]  Check an output table against its input
 scherlok accept --table T --reason "..." [--yes]  Make the current state the baseline, with a recorded approval
 scherlok dbt [--project-dir .] [--output json]  Profile dbt models from manifest
 scherlok dbt-run-and-watch [--build] [--output json]  Run dbt + profile in one step

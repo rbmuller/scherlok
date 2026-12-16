@@ -10,20 +10,20 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
 
-from scherlok.connectors.base import BaseConnector, InvalidTableNameError
+from scherlok.connectors.base import BaseConnector, InvalidTableNameError, RowWindow
 from scherlok.detector.anomaly_types import (
     DUPLICATE_KEYS,
     MISSING_KEYS,
     ROW_COUNT_MISMATCH,
     SUM_MISMATCH,
 )
-from scherlok.reconcile import reconcile_tables
+from scherlok.reconcile import Window, reconcile_tables
 
 DOUBLE_QUOTE = '"'
 BACKTICK = "`"
@@ -327,3 +327,210 @@ def test_an_anti_join_needs_a_key(make_connector):
     with pytest.raises(ValueError, match="at least one key column"):
         connector.count_unmatched_keys("a", "b", [])
     assert executed() == []
+
+
+# ----- the window (#165): bound values, in placeholder order ------------------------
+
+WINDOW = Window("day", "2026-12-15", "2026-12-16")
+SINCE, UNTIL = date(2026, 12, 15), date(2026, 12, 16)
+# Driver rows for a windowed reconcile: each side's window column type, then
+# the six rows of `RECONCILE_ROWS`.
+WINDOWED_ROWS = [{"column_type": "date"}, {"column_type": "DATE"}, *RECONCILE_ROWS]
+TYPE_LOOKUPS = 2
+PERCENT_PLACEHOLDER = "%s"
+PERCENT_COLUMN = "growth_%"
+
+
+def _calls(connector: BaseConnector) -> list[tuple[str, list]]:
+    """Each executed query with the values the driver was given, in order."""
+    query = connector.__dict__.get("_query")
+    if isinstance(query, MagicMock):
+        executed = query.call_args_list
+    else:
+        cursor = connector._conn.cursor.return_value.__enter__.return_value
+        executed = cursor.execute.call_args_list
+    return [
+        (call.args[0], list(call.args[1]) if len(call.args) > 1 and call.args[1] else [])
+        for call in executed
+    ]
+
+
+def _values(parameters: list) -> list:
+    """Bound values alone: BigQuery passes (name, type, value), the others the value."""
+    return [item[2] if isinstance(item, tuple) else item for item in parameters]
+
+
+def test_a_window_binds_its_bounds_in_placeholder_order(make_connector):
+    connector, _ = make_connector(WINDOWED_ROWS)
+
+    result = reconcile_tables(
+        connector, "raw.orders", "mart.orders",
+        key_columns=["order_id"], sum_columns=["amount"], window=WINDOW,
+    )
+
+    calls = _calls(connector)
+    assert len(calls) == len(WINDOWED_ROWS)
+    assert result.to_dict()["window"]["since"] == WINDOW.since
+    one_window, two_windows = [SINCE, UNTIL], [SINCE, UNTIL, SINCE, UNTIL]
+    # Stats count the table twice and the anti-joins read both tables.
+    expected = [two_windows, one_window, two_windows, one_window, two_windows, two_windows]
+    for (sql, parameters), bound in zip(calls[TYPE_LOOKUPS:], expected, strict=True):
+        assert _values(parameters) == bound, sql
+        assert WINDOW.since not in sql and WINDOW.until not in sql
+        placeholders = [connector._parameter_placeholder(index) for index in range(len(bound))]
+        if placeholders[0] == PERCENT_PLACEHOLDER:
+            assert sql.count(PERCENT_PLACEHOLDER) == len(bound)
+        else:
+            positions = [sql.index(placeholder) for placeholder in placeholders]
+            assert positions == sorted(positions)
+
+
+def test_a_windowed_reconcile_still_reads_aggregates_only(make_connector):
+    connector, _ = make_connector(WINDOWED_ROWS)
+
+    reconcile_tables(connector, "a", "b", key_columns=["k"], sum_columns=["amount"], window=WINDOW)
+
+    for sql, _parameters in _calls(connector)[TYPE_LOOKUPS:]:
+        assert sql.startswith(("SELECT COUNT(*)", "SELECT r.", "SELECT SUM(")), sql
+        assert "MIN(" not in sql and "MAX(" not in sql and "LIMIT" not in sql
+
+
+def test_without_a_window_nothing_is_bound_and_no_type_is_looked_up(make_connector):
+    connector, _ = make_connector(RECONCILE_ROWS)
+
+    reconcile_tables(connector, "a", "b", key_columns=["k"], sum_columns=[PERCENT_COLUMN])
+
+    calls = _calls(connector)
+    assert len(calls) == len(RECONCILE_ROWS)
+    for sql, parameters in calls:
+        assert parameters == [] and "column_type" not in sql
+        # With nothing bound the driver reads no placeholders, so `%` stays single.
+        assert "%%" not in sql
+
+
+def test_a_window_on_a_source_only_filters_that_table(make_connector):
+    connector, _ = make_connector([{"unmatched_keys": 0}])
+
+    connector.count_unmatched_keys("a", "b", ["k"], RowWindow("day", SINCE, UNTIL), None)
+
+    sql, parameters = _calls(connector)[0]
+    outer, inner = sql.split("NOT EXISTS")
+    assert _values(parameters) == [SINCE, UNTIL]
+    assert ">=" in outer and ">=" not in inner
+
+
+def test_an_open_window_binds_one_value(make_connector):
+    connector, _ = make_connector([{"table_rows": 3}])
+
+    connector.get_key_stats("orders", [], RowWindow("day", SINCE))
+
+    sql, parameters = _calls(connector)[0]
+    assert _values(parameters) == [SINCE]
+    assert ">=" in sql and "<" not in sql.replace("<=", "")
+
+
+@pytest.mark.parametrize(
+    ("name", "doubled"),
+    [("postgres", True), ("mysql", True), ("snowflake", True), ("bigquery", False)],
+)
+def test_a_percent_sign_in_a_name_is_doubled_only_for_percent_placeholders(
+    name, doubled, fake_pymysql
+):
+    connector, _ = CONNECTORS[name]([{"sum_0": Decimal("1")}])
+
+    connector.get_column_sums("orders", [PERCENT_COLUMN], RowWindow(PERCENT_COLUMN, "a", "b"))
+
+    sql, parameters = _calls(connector)[0]
+    assert _values(parameters) == ["a", "b"]
+    assert ("%%" in sql) is doubled
+    assert sql.upper().count("GROWTH_%%" if doubled else "GROWTH_%") == 3
+
+
+def test_postgres_looks_up_a_column_type_in_pg_catalog():
+    """Not information_schema, which has no materialized views."""
+    connector, _ = _postgres(
+        [{"column_type": "timestamp(3) with time zone"}, {"column_type": None}]
+    )
+
+    assert connector.get_column_type("raw.orders", "day") == "timestamp(3) with time zone"
+    assert connector.get_column_type("orders", "day") is None
+
+    (sql, qualified), (_, unqualified) = _calls(connector)
+    assert sql.startswith(
+        "SELECT MAX(pg_catalog.format_type(a.atttypid, a.atttypmod)) AS column_type "
+        "FROM pg_catalog.pg_attribute AS a "
+    )
+    assert "n.nspname = %s AND c.relname = %s AND a.attname = %s" in sql
+    assert "a.attnum > 0 AND NOT a.attisdropped" in sql
+    assert "information_schema" not in sql
+    assert qualified == ["raw", "orders", "day"]
+    assert unqualified == ["public", "orders", "day"]
+
+
+def test_mysql_looks_up_a_column_type_in_the_connection_database(fake_pymysql):
+    connector, _ = _mysql([{"column_type": "datetime"}, {"column_type": "date"}])
+
+    assert connector.get_column_type("orders", "day") == "datetime"
+    assert connector.get_column_type("other.orders", "day") == "date"
+
+    (sql, unqualified), (_, qualified) = _calls(connector)
+    assert "FROM information_schema.columns WHERE table_schema = %s" in sql
+    assert unqualified == ["shop", "orders", "day"]
+    assert qualified == ["other", "orders", "day"]
+
+
+def test_snowflake_looks_up_a_column_type_in_the_tables_own_database():
+    connector, _ = _snowflake([{"column_type": "TIMESTAMP_NTZ"}, {"column_type": "DATE"}])
+
+    assert connector.get_column_type("orders", "day") == "TIMESTAMP_NTZ"
+    assert connector.get_column_type("other_db.raw.orders", "day") == "DATE"
+
+    (sql, unqualified), (other_sql, qualified) = _calls(connector)
+    assert 'FROM "DB".information_schema.columns WHERE table_schema = %s' in sql
+    assert unqualified == ["SCHEMA", "ORDERS", "DAY"]
+    assert 'FROM "OTHER_DB".information_schema.columns' in other_sql
+    assert qualified == ["RAW", "ORDERS", "DAY"]
+
+
+def test_bigquery_looks_up_a_column_type_in_the_tables_own_dataset():
+    connector, _ = _bigquery([{"column_type": "TIMESTAMP"}])
+
+    assert connector.get_column_type("other_ds.orders", "Day") == "TIMESTAMP"
+
+    sql, parameters = _calls(connector)[0]
+    assert sql == (
+        "SELECT MAX(data_type) AS column_type FROM `proj`.`other_ds`.INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = @p0 AND table_name = @p1 AND LOWER(column_name) = LOWER(@p2)"
+    )
+    assert parameters == [
+        ("p0", "STRING", "other_ds"), ("p1", "STRING", "orders"), ("p2", "STRING", "Day"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "parameter_type", "aware"),
+    [("TIMESTAMP", "TIMESTAMP", True), ("DATETIME", "DATETIME", False), ("DATE", "DATE", None)],
+)
+def test_bigquery_binds_a_window_with_the_type_of_its_column(column_type, parameter_type, aware):
+    connector, _ = _bigquery([{"column_type": column_type}] * 2 + [{"table_rows": 1}] * 2)
+
+    reconcile_tables(connector, "a", "b", window=Window("day", "2026-12-15"))
+
+    sql, parameters = _calls(connector)[TYPE_LOOKUPS]
+    assert "WHERE `day` >= @p0" in sql
+    [(name, sent_type, value)] = parameters
+    assert (name, sent_type) == ("p0", parameter_type)
+    if aware is None:
+        assert value == SINCE
+    else:
+        assert value.replace(tzinfo=None) == datetime(2026, 12, 15)
+        assert (value.tzinfo is not None) is aware
+
+
+def test_a_window_column_one_table_lacks_stops_before_any_table_is_read(make_connector):
+    connector, _ = make_connector([{"column_type": "date"}, {"column_type": None}])
+
+    with pytest.raises(ValueError, match="Window column day not found in mart.orders"):
+        reconcile_tables(connector, "raw.orders", "mart.orders", window=WINDOW)
+
+    assert len(_calls(connector)) == TYPE_LOOKUPS

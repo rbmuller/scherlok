@@ -106,3 +106,65 @@ def test_nothing_is_saved(server, isolated_scherlok_dir):
     server.reconcile("orders", "orders_fanned", key_columns=["order_id"])
 
     assert not isolated_scherlok_dir.exists()
+
+
+# ----- the window (#165) ---------------------------------------------------------
+
+DAY_ROWS = 10
+
+
+@pytest.fixture()
+def dated(duck_connector):
+    """`orders` and its copy get a `day`, ten rows each; the copy loses one day's rows."""
+    execute = duck_connector._conn.execute
+    for table in ("orders", "orders_copy"):
+        execute(f"ALTER TABLE {table} ADD COLUMN day DATE")
+        execute(
+            f"UPDATE {table} SET day = DATE '2026-12-10' + CAST("
+            f"(CAST(replace(order_id, '{SENTINEL}-', '') AS INTEGER) - 1) // {DAY_ROWS} AS INTEGER)"
+        )
+    execute("DELETE FROM orders_copy WHERE day = DATE '2026-12-12'")
+    return duck_connector
+
+
+def test_a_window_limits_the_reconcile_to_its_rows(server, dated):
+    clean = server.reconcile(
+        "orders", "orders_copy", key_columns=["order_id"], sum_columns=["amount"],
+        window_column="day", since="2026-12-11", until="2026-12-12",
+    )
+    broken = server.reconcile(
+        "orders", "orders_copy", key_columns=["order_id"],
+        window_column="day", since="2026-12-12", until="2026-12-13",
+    )
+
+    assert clean["passed"] is True
+    assert clean["source"]["row_count"] == clean["target"]["row_count"] == DAY_ROWS
+    assert clean["window"] == {
+        "source_column": "day", "target_column": "day",
+        "since": "2026-12-11", "until": "2026-12-12",
+    }
+    assert broken["passed"] is False and broken["missing_keys"] == DAY_ROWS
+    assert SENTINEL not in json.dumps(broken)
+
+
+def test_a_window_column_must_be_in_both_tables(server, dated):
+    dated._conn.execute("ALTER TABLE orders_copy DROP COLUMN day")
+
+    with pytest.raises(ValueError, match=r"Columns not found in orders_copy: \['day'\]"):
+        server.reconcile("orders", "orders_copy", window_column="day", since="2026-12-11")
+
+
+def test_window_arguments_are_checked_before_connecting(server, monkeypatch):
+    monkeypatch.setattr(server, "_connect", lambda: pytest.fail("must not connect"))
+
+    with pytest.raises(ValueError, match="needs its column"):
+        server.reconcile("orders", "orders_copy", since="2026-12-11")
+    with pytest.raises(ValueError, match="needs a since value"):
+        server.reconcile("orders", "orders_copy", window_column="day")
+
+
+def test_a_window_bound_that_is_not_a_date_is_refused(server, dated):
+    with pytest.raises(ValueError, match="Invalid since value"):
+        server.reconcile(
+            "orders", "orders_copy", window_column="day", since="2026-12-11' OR '1'='1"
+        )

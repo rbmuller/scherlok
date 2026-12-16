@@ -163,6 +163,12 @@ class SnowflakeConnector(BaseConnector):
         """Quote a column name, upper-cased like the rest of this connector."""
         return self._quote_identifier(column.upper())
 
+    def _column_lookup(self, table: str, column: str) -> tuple[str, str, str, str]:
+        """The columns view of the table's own database, with every name upper-cased."""
+        database, schema, name = self._table_name_parts(table)
+        view = f"{self._quote_identifier(database)}{TABLE_NAME_SEPARATOR}{_COLUMNS_VIEW}"
+        return view, schema, name, column.upper()
+
     def _database_metadata(self, view: str) -> str:
         """The metadata ``view`` (`_TABLES_VIEW`, `_COLUMNS_VIEW`) of the connection's database."""
         database = self._quote_identifier(self._database.upper())
