@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from scherlok.approvals import accept_baseline, propose_baseline
 from scherlok.cli import app
 from scherlok.detector.anomaly_types import (
     ALL_NULL_COLUMN,
@@ -139,6 +140,42 @@ def test_varying_table_still_reports_the_drop_from_run_16_on(store):
     ]
     assert quiet_runs == []
     assert BROKEN_ROWS not in _learned_rows(store)
+
+
+def _accept_archive(store, connector):
+    _learn(store, connector, VARYING_COUNTS[:20])
+    connector.row_counts[TABLE] = 400
+    proposal = propose_baseline(connector, store, TABLE)
+    assert VOLUME_DROP in _critical_types(proposal.anomalies)
+    approval = proposal.approval(scope=store.scope, approved_by="test", reason="planned archive")
+    accept_baseline(store, proposal, approval)
+
+
+def test_accept_restarts_volume_and_column_learning_without_erasing_history(store):
+    class Orders(FakeConnector):
+        def get_column_stats(self, table, column):
+            rows = self.row_counts[table]
+            return {"mean": rows / 2, "stddev": 10, "null_count": 0, "distinct_count": rows}
+
+    connector = Orders(orders=BASELINE_ROWS)
+    _accept_archive(store, connector)
+
+    for rows in (400, 398, 402, 401):
+        assert _run(store, connector, rows) == []
+    assert len(_learned_rows(store)) == 25  # history remains visible to the dashboard
+
+    # A small drop only the new five-sample adaptive baseline can detect.
+    [drop] = [a for a in _run(store, connector, 380) if a["type"] == VOLUME_DROP]
+    assert drop["baseline"] == 400
+
+
+def test_accept_still_catches_a_real_drop_on_the_very_next_run(store):
+    connector = FakeConnector(orders=BASELINE_ROWS)
+    _accept_archive(store, connector)
+
+    [drop] = [a for a in _run(store, connector, 150) if a["type"] == VOLUME_DROP]
+    assert drop["severity"] == Severity.CRITICAL
+    assert drop["baseline"] == 400
 
 
 # ----- what is still learned ---------------------------------------------------

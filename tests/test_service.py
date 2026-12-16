@@ -57,6 +57,8 @@ class FakeConnector:
 def test_profile_and_detect_reads_and_reuses_distribution_history():
     distribution_history = [{"mean": 10, "null_rate": 0, "distinct_count": 100}]
     store = MagicMock()
+    approved_at = "2026-01-01T00:00:00+00:00"
+    store.latest_approval_time.return_value = approved_at
     store.get_profile_history.side_effect = [[], distribution_history]
     store.get_latest_profile.side_effect = lambda table, profile_type: {
         "volume": {"row_count": 100},
@@ -77,16 +79,14 @@ def test_profile_and_detect_reads_and_reuses_distribution_history():
         profile_and_detect(FakeConnector(), store, "users")
 
     assert store.get_profile_history.call_args_list == [
-        call("users", "volume", days=None, limit=30),
-        call("users", "distribution:id", days=None, limit=30),
+        call("users", "volume", days=None, limit=30, since=approved_at),
+        call("users", "distribution:id", days=None, limit=30, since=approved_at),
     ]
     assert volume.call_args.kwargs["history"] == []
     assert nullability.call_args.kwargs["history"] is distribution_history
     assert distribution.call_args.kwargs["history"] is distribution_history
     assert cardinality.call_args.kwargs["history"] is distribution_history
-    assert store.method_calls[0] == call.get_profile_history(
-        "users", "volume", days=None, limit=30
-    )
+    assert store.method_calls[0] == call.latest_approval_time("users")
     save_index = next(
         index for index, item in enumerate(store.method_calls) if item[0] == "save_profiles"
     )

@@ -254,8 +254,9 @@ def inspect_table(
     sampled = CHECK_VOLUME in skip
 
     current_vol = profile_volume(connector, table)
+    approved_at = store.latest_approval_time(table)
     volume_history = store.get_profile_history(
-        table, VOLUME_PROFILE, days=None, limit=ADAPTIVE_HISTORY_LIMIT
+        table, VOLUME_PROFILE, days=None, limit=ADAPTIVE_HISTORY_LIMIT, since=approved_at
     )
     stored_vol = store.get_latest_profile(table, VOLUME_PROFILE)
     if stored_vol:
@@ -340,6 +341,7 @@ def inspect_table(
                             INCREMENT_PROFILE,
                             days=None,
                             limit=ADAPTIVE_HISTORY_LIMIT,
+                            since=approved_at,
                         )
                         matching_history = _matching_increment_history(
                             stored_increment,
@@ -384,6 +386,7 @@ def inspect_table(
                 f"distribution:{col_name}",
                 days=None,
                 limit=ADAPTIVE_HISTORY_LIMIT,
+                since=approved_at,
             )
         stored_dist = store.get_latest_profile(table, f"distribution:{col_name}")
         if stored_dist:
