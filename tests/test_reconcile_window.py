@@ -364,6 +364,10 @@ MIDNIGHT = datetime(2026, 12, 11, tzinfo=UTC)
         ("2026-12-11T00:00:00", "DATETIME", MIDNIGHT),
         ("2026-12-11 00:00:00", "datetime", MIDNIGHT),
         ("2026-12-11T00:00:00Z", "TIMESTAMP", MIDNIGHT),
+        # Python 3.10 reads a fraction of three or six digits only.
+        ("2026-12-11T00:00:00.5", "TIMESTAMP", MIDNIGHT + timedelta(milliseconds=500)),
+        ("2026-12-11T00:00:00.25Z", "TIMESTAMP", MIDNIGHT + timedelta(milliseconds=250)),
+        ("2026-12-11 00:00:00.123456789+00:00", "TIMESTAMP", MIDNIGHT.replace(microsecond=123456)),
         ("2026-12-10T21:00:00-03:00", "timestamp with time zone", MIDNIGHT),
         ("42", "bigint", 42),
         ("42", "INT64", 42),

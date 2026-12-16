@@ -22,6 +22,7 @@ suspicious, so any finding fails the run.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -82,6 +83,10 @@ TEXT_TYPE_MARKERS = ("char", "text", "string")
 WINDOW_TYPES_HINT = "a date, a timestamp, a number or text"
 UTC_SUFFIX = "z"
 UTC_OFFSET = "+00:00"
+# `datetime.fromisoformat` on Python 3.10 reads a fraction of three or six
+# digits only, so any fraction is brought to six.
+SECOND_FRACTION = re.compile(r"\.(\d+)")
+MICROSECOND_DIGITS = 6
 
 # Upper bound on key and on sum columns, which also bounds the output size.
 MAX_COLUMNS = 32
@@ -389,10 +394,16 @@ def _parse_timestamp(text: str) -> datetime:
     value = text.strip()
     if value.lower().endswith(UTC_SUFFIX):
         value = value[: -len(UTC_SUFFIX)] + UTC_OFFSET
+    value = SECOND_FRACTION.sub(_six_digit_fraction, value, count=1)
     moment = datetime.fromisoformat(value)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc)
+
+
+def _six_digit_fraction(fraction: re.Match[str]) -> str:
+    digits = fraction.group(1)[:MICROSECOND_DIGITS].ljust(MICROSECOND_DIGITS, "0")
+    return f".{digits}"
 
 
 def _parse_number(text: str) -> int | Decimal:
