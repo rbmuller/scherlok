@@ -534,3 +534,86 @@ def test_a_window_column_one_table_lacks_stops_before_any_table_is_read(make_con
         reconcile_tables(connector, "raw.orders", "mart.orders", window=WINDOW)
 
     assert len(_calls(connector)) == TYPE_LOOKUPS
+
+
+# ----- rollup (#165): same queries, another comparison --------------------------------
+
+# Source: 30 rows over 10 keys. Target: one row per key.
+ROLLUP_ROWS = [
+    {"table_rows": 30, "distinct_keys": 10, "duplicate_keys": 10, "keyed_rows": 30},
+    {"table_rows": 10, "distinct_keys": 10, "duplicate_keys": 0, "keyed_rows": 10},
+    {"unmatched_keys": 0},
+    {"unmatched_keys": 0},
+]
+
+
+def test_rollup_compares_target_rows_with_source_keys_using_the_same_queries(make_connector):
+    plain, plain_executed = make_connector(ROLLUP_ROWS)
+    rolled, rolled_executed = make_connector(ROLLUP_ROWS)
+
+    same_grain = reconcile_tables(plain, "raw.lines", "mart.orders", key_columns=["order_id"])
+    rollup = reconcile_tables(
+        rolled, "raw.lines", "mart.orders", key_columns=["order_id"], rollup=True
+    )
+
+    assert [a["type"] for a in same_grain.anomalies] == [ROW_COUNT_MISMATCH]
+    assert rollup.passed and rollup.to_dict()["rollup"] is True
+    assert rolled_executed() == plain_executed()
+
+
+# ----- columns named differently on each side (#165) -----------------------------------
+
+MAPPED_ROWS = [
+    {"table_rows": 10, "distinct_keys": 10, "duplicate_keys": 0, "keyed_rows": 10},
+    {"sum_0": Decimal("100.00")},
+    {"table_rows": 10, "distinct_keys": 10, "duplicate_keys": 0, "keyed_rows": 10},
+    {"sum_0": Decimal("100.00")},
+    {"unmatched_keys": 0},
+    {"unmatched_keys": 0},
+]
+
+
+def test_each_side_is_queried_with_its_own_column_names(make_connector):
+    connector, executed = make_connector(MAPPED_ROWS)
+
+    result = reconcile_tables(
+        connector, "raw.charges", "mart.payments",
+        key_columns=["charge_id=payment_id"], sum_columns=["gross=amount"],
+    )
+
+    source_stats, source_sums, target_stats, target_sums, missing, extra = (
+        sql.upper() for sql in executed()
+    )
+    assert "CHARGE_ID" in source_stats and "PAYMENT_ID" not in source_stats
+    assert "PAYMENT_ID" in target_stats and "CHARGE_ID" not in target_stats
+    assert "GROSS" in source_sums and "AMOUNT" not in source_sums
+    assert "AMOUNT" in target_sums and "GROSS" not in target_sums
+    # The outer table is `s`, the other one `o`.
+    assert missing.count("S.") == missing.count("CHARGE_ID")
+    assert missing.count("O.") == missing.count("PAYMENT_ID") == 1
+    assert extra.count("S.") == extra.count("PAYMENT_ID")
+    assert extra.count("O.") == extra.count("CHARGE_ID") == 1
+    assert result.passed
+    assert result.to_dict()["source"]["sums"] == {"gross=amount": 100}
+
+
+def test_postgres_joins_a_key_named_differently_in_each_table():
+    connector, executed = _postgres([{"unmatched_keys": 0}])
+
+    connector.count_unmatched_keys(
+        "raw.charges", "mart.payments", ["processor", "charge_id"],
+        other_key_columns=["processor", "payment_id"],
+    )
+
+    sql = executed()[0]
+    assert 'SELECT DISTINCT s."processor", s."charge_id" FROM "raw"."charges" AS s' in sql
+    assert 's."processor" IS NOT NULL AND s."charge_id" IS NOT NULL' in sql
+    assert 'o."processor" = s."processor" AND o."payment_id" = s."charge_id"' in sql
+
+
+def test_a_key_with_a_different_number_of_columns_on_each_side_is_refused(make_connector):
+    connector, executed = make_connector([])
+
+    with pytest.raises(ValueError, match="different number of columns"):
+        connector.count_unmatched_keys("a", "b", ["k"], other_key_columns=["k", "j"])
+    assert executed() == []

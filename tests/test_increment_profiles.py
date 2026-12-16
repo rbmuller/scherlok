@@ -91,9 +91,10 @@ def test_increment_watermark_rejects_future_values_and_keeps_native_precision():
     nanosecond_value = "2026-12-10 12:00:00.123456789 +00:00"
     nanosecond_future = future.strftime("%Y-%m-%d %H:%M:%S.%f") + "789 +00:00"
 
-    assert _valid_increment_watermark(future, "orders", "loaded_at", "timestamp") is None
+    until = future - timedelta(minutes=1)
+    assert _valid_increment_watermark(future, "orders", "loaded_at", "timestamp", until) is None
     assert (
-        _valid_increment_watermark(nanosecond_future, "orders", "loaded_at", "TIMESTAMP_NS")
+        _valid_increment_watermark(nanosecond_future, "orders", "loaded_at", "TIMESTAMP_NS", until)
         is None
     )
     assert _normalize_increment_watermark("2026-12-10", "date") == date(2026, 12, 10)
@@ -109,9 +110,13 @@ def test_zoned_nanosecond_watermark_keeps_precision_and_accepts_legacy_spacing(o
     cursor = f"2026-12-10 12:00:00.123456789{offset}"
     legacy_cursor = f"2026-12-10 12:00:00.123456789 {offset}"
 
-    assert _valid_increment_watermark(cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)") == cursor
+    until = datetime(2099, 1, 1, tzinfo=timezone.utc)
     assert (
-        _valid_increment_watermark(legacy_cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)")
+        _valid_increment_watermark(cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)", until)
+        == cursor
+    )
+    assert (
+        _valid_increment_watermark(legacy_cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)", until)
         == legacy_cursor
     )
 

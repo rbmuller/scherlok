@@ -4,7 +4,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from typing import Any
 
 # Keys of `get_key_stats`. Counts only: a key value is never read back.
@@ -49,7 +49,6 @@ INCREMENT_ROW_COUNT = "increment_row_count"
 INCREMENT_WATERMARK = "increment_watermark"
 # Name of the bound value at a position, for dialects with named parameters.
 PARAMETER_NAME = "p{}"
-INCREMENT_FUTURE_TOLERANCE = timedelta(minutes=5)
 INCREMENT_NULL_COUNT_ALIAS = "increment_null_count_{}"
 INCREMENT_MEAN_ALIAS = "increment_mean_{}"
 NUMERIC_TYPE_NAMES = frozenset({
@@ -187,6 +186,7 @@ class BaseConnector(ABC):
         *,
         freshness_column: str | None = None,
         after: date | datetime | str | None = None,
+        until: datetime | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Return aggregate statistics for every named column in ``table``.
 
@@ -195,10 +195,10 @@ class BaseConnector(ABC):
         chunk of columns. With both ``freshness_column`` and ``after``, return
         one aggregate profile of rows strictly newer than ``after``.
         """
-        if freshness_column is not None or after is not None:
-            if freshness_column is None or after is None:
-                raise ValueError("freshness_column and after must be provided together")
-            return self._get_increment_stats(table, columns, freshness_column, after)
+        if freshness_column is not None or after is not None or until is not None:
+            if freshness_column is None or after is None or until is None:
+                raise ValueError("freshness_column, after and until must be provided together")
+            return self._get_increment_stats(table, columns, freshness_column, after, until)
         return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
 
     def _get_increment_stats(
@@ -207,6 +207,7 @@ class BaseConnector(ABC):
         columns: Sequence[dict],
         freshness_column: str,
         after: date | datetime | str,
+        until: datetime,
     ) -> IncrementStats:
         """Profile new rows in one query without returning values from rows."""
         quoted_freshness_column = self._quote_column(freshness_column)
@@ -247,7 +248,7 @@ class BaseConnector(ABC):
             (
                 self._increment_watermark_parameter(after, freshness_type),
                 self._increment_watermark_parameter(
-                    datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE, freshness_type
+                    until, freshness_type
                 ),
             ),
         )
@@ -352,13 +353,13 @@ class BaseConnector(ABC):
         return row[_LATEST_ALIAS]
 
     def get_latest_increment_timestamp(
-        self, table: str, column: str, data_type: object
+        self, table: str, column: str, data_type: object, until: datetime
     ) -> Any:
         """Find the latest eligible cursor without allowing future rows to poison the seed."""
         quoted = self._escape_identifier_percent(self._quote_column(column))
         table_name = self._escape_identifier_percent(self._quote_listed_table(table))
         bound = self._increment_watermark_parameter(
-            datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE, data_type
+            until, data_type
         )
         row = self._fetch_one(
             f"SELECT {self._latest_watermark_value(quoted, data_type)} AS {_LATEST_ALIAS} "
@@ -528,25 +529,33 @@ class BaseConnector(ABC):
         key_columns: Sequence[str],
         window: RowWindow | None = None,
         other_window: RowWindow | None = None,
+        other_key_columns: Sequence[str] | None = None,
     ) -> int:
         """Count the distinct keys of ``table`` that ``other_table`` doesn't have.
 
         An anti-join on every key column. Keys with a NULL part are left out,
         since NULL never equals anything. ``window`` limits the rows of
         ``table`` and ``other_window`` those of ``other_table``; both are
-        needed for neither table to be read in full.
+        needed for neither table to be read in full. ``other_key_columns``
+        names the key in ``other_table``, column for column, when it differs.
         """
         if not key_columns:
             raise ValueError("count_unmatched_keys needs at least one key column.")
+        other_columns = key_columns if other_key_columns is None else other_key_columns
+        if len(other_columns) != len(key_columns):
+            raise ValueError("The key has a different number of columns in each table.")
         statement = _Statement(self, window, other_window)
         keys = [statement.column(column) for column in key_columns]
+        other_keys = [statement.column(column) for column in other_columns]
         selected = ", ".join(f"s.{key}" for key in keys)
         # The outer window comes first in the SQL, so its values are bound first.
         outer_rows = _all_of(
             " AND ".join(f"s.{key} IS NOT NULL" for key in keys), statement.window(window, "s.")
         )
         inner_rows = _all_of(
-            " AND ".join(f"o.{key} = s.{key}" for key in keys),
+            " AND ".join(
+                f"o.{other_key} = s.{key}" for key, other_key in zip(keys, other_keys, strict=True)
+            ),
             statement.window(other_window, "o."),
         )
         row = self._fetch_one(

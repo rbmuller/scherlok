@@ -13,13 +13,12 @@ import logging
 import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from scherlok.alerter.exitcode import FAIL_ON_CRITICAL, fails_gate, normalize_fail_on
 from scherlok.connectors.base import (
-    INCREMENT_FUTURE_TOLERANCE,
     ROW_COUNT,
     STAT_MEAN,
     STAT_NULL_COUNT,
@@ -71,6 +70,7 @@ from scherlok.store.sqlite import (
 )
 
 VOLUME_PROFILE = "volume"
+INCREMENT_FUTURE_TOLERANCE = timedelta(minutes=5)
 SCHEMA_PROFILE = "schema"
 FRESHNESS_PROFILE = "freshness"
 INCREMENT_PROFILE = "increment"
@@ -289,6 +289,7 @@ def inspect_table(
         and not sampled
         and not skip_increments
     ):
+        until = datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE
         data_type = _column_type(columns, increment_col)
         watermark_type = _increment_watermark_profile_type(increment_col)
         stored_watermark_profile = store.get_latest_profile(table, watermark_type)
@@ -297,6 +298,7 @@ def inspect_table(
             table,
             increment_col,
             data_type,
+            until,
         )
         if previous_watermark is None:
             seeded_watermark = _seed_increment_watermark(
@@ -304,6 +306,7 @@ def inspect_table(
                 table,
                 increment_col,
                 data_type,
+                until,
             )
             if seeded_watermark is not None:
                 increment_watermarks[increment_col] = _increment_watermark_profile(
@@ -318,6 +321,7 @@ def inspect_table(
                     columns,
                     freshness_column=increment_col,
                     after=previous_watermark,
+                    until=until,
                 )
                 next_watermark = (
                     _valid_increment_watermark(
@@ -325,6 +329,7 @@ def inspect_table(
                         table,
                         increment_col,
                         data_type,
+                        until,
                     )
                     if isinstance(stats, IncrementStats) and stats.row_count > 0
                     else None
@@ -434,6 +439,7 @@ def _stored_increment_watermark(
     table: str,
     freshness_column: str,
     data_type: object,
+    until: datetime,
 ) -> date | datetime | str | None:
     """Return the saved watermark only for the matching load-time column."""
     if profile is None or profile.get(FRESHNESS_COLUMN) != freshness_column:
@@ -443,6 +449,7 @@ def _stored_increment_watermark(
         table,
         freshness_column,
         data_type,
+        until,
     )
 
 
@@ -451,10 +458,13 @@ def _seed_increment_watermark(
     table: str,
     freshness_column_name: str,
     data_type: object,
+    until: datetime,
 ) -> date | datetime | str | None:
     """Establish a column-specific watermark without depending on metadata freshness."""
     try:
-        latest = connector.get_latest_increment_timestamp(table, freshness_column_name, data_type)
+        latest = connector.get_latest_increment_timestamp(
+            table, freshness_column_name, data_type, until
+        )
     except Exception as error:
         logger.warning(
             "Skipping increment profile for %s.%s after %s: %s",
@@ -464,7 +474,7 @@ def _seed_increment_watermark(
             _error_summary(error),
         )
         return None
-    return _valid_increment_watermark(latest, table, freshness_column_name, data_type)
+    return _valid_increment_watermark(latest, table, freshness_column_name, data_type, until)
 
 
 def _valid_increment_watermark(
@@ -472,13 +482,14 @@ def _valid_increment_watermark(
     table: str,
     column: str,
     data_type: object,
+    until: datetime,
 ) -> date | datetime | str | None:
     """Normalize a cursor and reject invalid or implausibly future timestamps."""
     normalized = _normalize_increment_watermark(value, data_type)
     moment = _as_utc_datetime(value)
     if normalized is None or moment is None:
         return None
-    if moment > datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE:
+    if moment > until:
         logger.warning(
             "Skipping increment profile for %s.%s: watermark is more than five minutes "
             "in the future.",

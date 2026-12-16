@@ -168,3 +168,60 @@ def test_a_window_bound_that_is_not_a_date_is_refused(server, dated):
         server.reconcile(
             "orders", "orders_copy", window_column="day", since="2026-12-11' OR '1'='1"
         )
+
+
+# ----- rollup (#165) -------------------------------------------------------------------
+
+def test_rollup_reconciles_an_aggregate(server, duck_connector):
+    duck_connector._conn.execute(
+        "CREATE TABLE order_lines AS SELECT order_id, amount / 2 AS amount FROM orders "
+        "UNION ALL SELECT order_id, amount / 2 FROM orders"
+    )
+
+    same_grain = server.reconcile("order_lines", "orders", key_columns=["order_id"])
+    rollup = server.reconcile(
+        "order_lines", "orders", key_columns=["order_id"], sum_columns=["amount"], rollup=True
+    )
+
+    assert same_grain["passed"] is False
+    assert [a["type"] for a in same_grain["anomalies"]] == [ROW_COUNT_MISMATCH]
+    assert rollup["passed"] is True and rollup["rollup"] is True
+
+
+def test_rollup_needs_a_key_before_connecting(server, monkeypatch):
+    monkeypatch.setattr(server, "_connect", lambda: pytest.fail("must not connect"))
+
+    with pytest.raises(ValueError, match="A rollup needs a key"):
+        server.reconcile("orders", "orders_copy", sum_columns=["amount"], rollup=True)
+
+
+# ----- columns named differently on each side (#165) -----------------------------------
+
+@pytest.fixture()
+def renamed(duck_connector):
+    """`payments`: the rows of `orders` under other column names."""
+    duck_connector._conn.execute(
+        "CREATE TABLE payments AS SELECT order_id AS payment_id, amount AS gross FROM orders"
+    )
+    return duck_connector
+
+
+def test_columns_named_differently_reconcile(server, renamed):
+    out = server.reconcile(
+        "orders", "payments", key_columns=["order_id=payment_id"], sum_columns=["amount=gross"]
+    )
+
+    assert out["passed"] is True
+    assert out["key"] == ["order_id=payment_id"] and out["sum"] == ["amount=gross"]
+    assert out["source"]["sums"] == out["target"]["sums"]
+
+
+def test_each_side_of_a_pair_must_exist_in_its_own_table(server, renamed):
+    with pytest.raises(ValueError, match=r"Columns not found in payments: \['order_id'\]"):
+        server.reconcile("orders", "payments", key_columns=["order_id"])
+    with pytest.raises(ValueError, match=r"Columns not found in orders: \['total'\]"):
+        server.reconcile("orders", "payments", sum_columns=["total=gross"])
+    with pytest.raises(ValueError, match=r"Columns not found in payments: \['day'\]"):
+        server.reconcile(
+            "orders", "payments", window_column="order_id=day", since="2026-12-11"
+        )

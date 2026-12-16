@@ -6,6 +6,12 @@ This compares a pipeline's output (the target) with its input (the source),
 in the same database: row counts, a key repeated in the target, keys lost or
 added, and column totals.
 
+With a rollup, the target is an aggregate holding one row per key of the
+source, so its rows are compared with the source's distinct keys.
+
+A column may have a different name on each side (`ColumnPair`): a key, a
+total or the window column is then given as ``source=target``.
+
 A window (`Window`) limits both tables to the rows whose column falls in a
 range, so a partitioned or append-only table is not read in full. Its bounds
 arrive as text and are bound as query parameters, never written into SQL.
@@ -63,6 +69,7 @@ RECONCILE_TYPES = (ROW_COUNT_MISMATCH, DUPLICATE_KEYS, MISSING_KEYS, EXTRA_KEYS,
 # the target (`current`). Missing and extra keys compare the count found
 # (`current`) with the zero expected (`baseline`).
 EXPECTED_UNMATCHED_KEYS = 0
+EXPECTED_ROLLUP_DUPLICATES = 0
 
 # Result keys, shared by `scherlok reconcile --output json` and MCP `reconcile`.
 SOURCE_KEY = "source"
@@ -71,6 +78,7 @@ TABLE_KEY = "table"
 SUMS_KEY = "sums"
 KEY_COLUMNS_KEY = "key"
 SUM_COLUMNS_KEY = "sum"
+ROLLUP_KEY = "rollup"
 WINDOW_KEY = "window"
 WINDOW_SOURCE_COLUMN_KEY = "source_column"
 WINDOW_TARGET_COLUMN_KEY = "target_column"
@@ -94,6 +102,10 @@ MICROSECOND_DIGITS = 6
 MAX_COLUMNS = 32
 
 KEY_SEPARATOR = ", "
+COLUMN_PAIR_SEPARATOR = "="
+KEY_KIND = "key"
+SUM_KIND = "sum"
+WINDOW_KIND = "window"
 NULL_TOTAL = "NULL"
 
 T = TypeVar("T")
@@ -104,6 +116,36 @@ class ReconcileError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ColumnPair:
+    """A column of the source and the column of the target it is compared with."""
+
+    source: str
+    target: str
+
+    @classmethod
+    def parse(cls, spec: str, kind: str) -> ColumnPair:
+        """Read ``name``, the same on both sides, or ``source=target``.
+
+        The first ``=`` separates the two names, so a column whose own name
+        holds one can't be named. ``kind`` (key, sum, window) only names the
+        column in the error raised for an empty name.
+        """
+        source, separator, target = spec.partition(COLUMN_PAIR_SEPARATOR)
+        if not separator:
+            target = source
+        if not source or not target:
+            raise ValueError(f"Empty {kind} column name.")
+        return cls(source=source, target=target)
+
+    @property
+    def label(self) -> str:
+        """How the pair is written and reported: one name, or ``source=target``."""
+        if self.source == self.target:
+            return self.source
+        return f"{self.source}{COLUMN_PAIR_SEPARATOR}{self.target}"
+
+
+@dataclass(frozen=True)
 class Window:
     """The rows to reconcile: those whose ``column`` is in ``[since, until)``.
 
@@ -111,16 +153,22 @@ class Window:
     are read against the column's type in each table. The column must hold the
     same value for a row on both sides (an event or partition date), not a
     load time, which differs between a source and its target.
+    ``target_column`` names it in the target when the name differs there.
     """
 
     column: str
     since: str
     until: str | None = None
+    target_column: str | None = None
+
+    @property
+    def columns(self) -> ColumnPair:
+        return ColumnPair(source=self.column, target=self.target_column or self.column)
 
     def to_dict(self) -> dict[str, str | None]:
         return {
-            WINDOW_SOURCE_COLUMN_KEY: self.column,
-            WINDOW_TARGET_COLUMN_KEY: self.column,
+            WINDOW_SOURCE_COLUMN_KEY: self.columns.source,
+            WINDOW_TARGET_COLUMN_KEY: self.columns.target,
             WINDOW_SINCE_KEY: self.since,
             WINDOW_UNTIL_KEY: self.until,
         }
@@ -156,6 +204,7 @@ class ReconcileResult:
     key_columns: list[str]
     sum_columns: list[str]
     tolerance: float
+    rollup: bool = False
     window: Window | None = None
     missing_keys: int | None = None
     extra_keys: int | None = None
@@ -174,6 +223,7 @@ class ReconcileResult:
             KEY_COLUMNS_KEY: list(self.key_columns),
             SUM_COLUMNS_KEY: list(self.sum_columns),
             "tolerance": self.tolerance,
+            ROLLUP_KEY: self.rollup,
             WINDOW_KEY: self.window.to_dict() if self.window else None,
             MISSING_KEYS: self.missing_keys,
             EXTRA_KEYS: self.extra_keys,
@@ -189,12 +239,17 @@ def validate_reconcile_args(
     key_columns: Sequence[str] | None,
     sum_columns: Sequence[str] | None,
     tolerance: float,
+    rollup: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Check the arguments before any query; return the key and sum columns, deduplicated.
 
+    A column is a name, or ``source=target`` when the two tables name it
+    differently (`split_columns` gives each side's names).
+
     Raises ValueError for an empty or identical table pair, an empty or
-    excess column list entry, or a tolerance that is negative or not finite
-    (NaN would compare false and pass every total).
+    excess column list entry, a tolerance that is negative or not finite
+    (NaN would compare false and pass every total), or a rollup without the
+    key the target has one row for.
     """
     if not source or not target:
         raise ValueError("Both a source and a target table are required.")
@@ -202,8 +257,10 @@ def validate_reconcile_args(
         raise ValueError("Source and target must be different tables.")
     if not math.isfinite(tolerance) or tolerance < 0:
         raise ValueError(f"Tolerance must be a finite number of 0 or more, got {tolerance}.")
-    keys = _unique_columns(key_columns, "key")
-    sums = _unique_columns(sum_columns, "sum")
+    keys = _unique_columns(key_columns, KEY_KIND)
+    sums = _unique_columns(sum_columns, SUM_KIND)
+    if rollup and not keys:
+        raise ValueError("A rollup needs a key: name the columns the target has one row for.")
     return keys, sums
 
 
@@ -220,11 +277,17 @@ def validate_window(
         if since is not None or until is not None:
             raise ValueError("A window needs its column: give the window column too.")
         return None
-    if not column:
-        raise ValueError("Empty window column name.")
+    columns = ColumnPair.parse(column, WINDOW_KIND)
     if since is None:
-        raise ValueError(f"A window on {column} needs a since value to start from.")
-    return Window(column=column, since=since, until=until)
+        raise ValueError(f"A window on {columns.label} needs a since value to start from.")
+    target_column = None if columns.target == columns.source else columns.target
+    return Window(column=columns.source, since=since, until=until, target_column=target_column)
+
+
+def split_columns(columns: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The source's names and the target's names of ``columns``, in the same order."""
+    pairs = [ColumnPair.parse(column, KEY_KIND) for column in columns]
+    return [pair.source for pair in pairs], [pair.target for pair in pairs]
 
 
 def parse_window_value(text: str, column_type: str, bound: str, column: str) -> Any:
@@ -269,6 +332,7 @@ def reconcile_tables(
     sum_columns: Sequence[str] | None = None,
     tolerance: float = 0.0,
     window: Window | None = None,
+    rollup: bool = False,
 ) -> ReconcileResult:
     """Compare ``target`` with the ``source`` it was built from, in one database.
 
@@ -280,30 +344,48 @@ def reconcile_tables(
     non-NULL value counts as 0). With a ``window``, every one of those reads
     only its rows, on both sides. Saves nothing.
 
+    ``rollup`` says the target is an aggregate with one row per key of the
+    source. Its rows with a key are then compared with the source's distinct
+    keys, not with its rows, and a key the source repeats is expected. The
+    other checks are the same: a key repeated in the target still fails.
+
     Raises ValueError for invalid arguments, table names or window bounds,
     and ReconcileError when a query fails.
     """
-    keys, sums = validate_reconcile_args(source, target, key_columns, sum_columns, tolerance)
-    source_rows = _row_window(connector, source, window)
-    target_rows = _row_window(connector, target, window)
-    source_totals = _table_totals(connector, source, keys, sums, source_rows)
-    target_totals = _table_totals(connector, target, keys, sums, target_rows)
+    keys, sums = validate_reconcile_args(
+        source, target, key_columns, sum_columns, tolerance, rollup
+    )
+    source_keys, target_keys = split_columns(keys)
+    source_sums, target_sums = split_columns(sums)
+    source_rows = target_rows = None
+    if window is not None:
+        source_rows = _row_window(connector, source, window.columns.source, window)
+        target_rows = _row_window(connector, target, window.columns.target, window)
+    source_totals = _table_totals(
+        connector, source, source_keys, dict(zip(sums, source_sums, strict=True)), source_rows
+    )
+    target_totals = _table_totals(
+        connector, target, target_keys, dict(zip(sums, target_sums, strict=True)), target_rows
+    )
     result = ReconcileResult(
         source=source_totals,
         target=target_totals,
         key_columns=keys,
         sum_columns=sums,
         tolerance=tolerance,
+        rollup=rollup,
         window=window,
     )
     if keys:
         result.missing_keys = _run_query(
             f"count the keys of {source} missing from {target}",
-            connector.count_unmatched_keys, source, target, keys, source_rows, target_rows,
+            connector.count_unmatched_keys,
+            source, target, source_keys, source_rows, target_rows, target_keys,
         )
         result.extra_keys = _run_query(
             f"count the keys of {target} missing from {source}",
-            connector.count_unmatched_keys, target, source, keys, target_rows, source_rows,
+            connector.count_unmatched_keys,
+            target, source, target_keys, target_rows, source_rows, source_keys,
         )
     result.anomalies = _findings(result)
     return result
@@ -338,12 +420,11 @@ def sums_match(source_total: Any, target_total: Any, tolerance: float) -> bool:
     return abs(target_value - source_value) <= _as_decimal(tolerance)
 
 
-def _unique_columns(columns: Sequence[str] | None, label: str) -> list[str]:
-    unique = list(dict.fromkeys(columns or ()))
-    if not all(unique):
-        raise ValueError(f"Empty {label} column name.")
+def _unique_columns(columns: Sequence[str] | None, kind: str) -> list[str]:
+    """Each column once, as its pair is written: ``a=a`` and ``a`` are one column."""
+    unique = list(dict.fromkeys(ColumnPair.parse(column, kind).label for column in columns or ()))
     if len(unique) > MAX_COLUMNS:
-        raise ValueError(f"At most {MAX_COLUMNS} {label} columns, got {len(unique)}.")
+        raise ValueError(f"At most {MAX_COLUMNS} {kind} columns, got {len(unique)}.")
     return unique
 
 
@@ -366,28 +447,29 @@ def _run_query(step: str, query: Callable[..., T], *args: Any) -> T:
 
 
 def _row_window(
-    connector: BaseConnector, table: str, window: Window | None
-) -> RowWindow | None:
-    """``window`` as values the connector can bind against ``table``'s column."""
-    if window is None:
-        return None
+    connector: BaseConnector, table: str, column: str, window: Window
+) -> RowWindow:
+    """``window`` as values the connector can bind against ``column`` of ``table``.
+
+    Each side reads the same text against its own column's type, so a
+    timestamp in the source can face a date in the target.
+    """
     column_type = _run_query(
-        f"read the type of {window.column} in {table}",
-        connector.get_column_type, table, window.column,
+        f"read the type of {column} in {table}", connector.get_column_type, table, column
     )
     if column_type is None:
-        raise ValueError(f"Window column {window.column} not found in {table}.")
-    since = parse_window_value(window.since, column_type, WINDOW_SINCE_KEY, window.column)
+        raise ValueError(f"Window column {column} not found in {table}.")
+    since = parse_window_value(window.since, column_type, WINDOW_SINCE_KEY, column)
     until = None
     if window.until is not None:
-        until = parse_window_value(window.until, column_type, WINDOW_UNTIL_KEY, window.column)
+        until = parse_window_value(window.until, column_type, WINDOW_UNTIL_KEY, column)
         if until <= since:
             raise ValueError(
-                f"The window on {window.column} is empty: until ({window.until}) "
+                f"The window on {column} is empty: until ({window.until}) "
                 f"must come after since ({window.since})."
             )
     return RowWindow(
-        column=window.column,
+        column=column,
         since=connector.window_parameter(since, column_type),
         until=None if until is None else connector.window_parameter(until, column_type),
     )
@@ -424,17 +506,20 @@ def _table_totals(
     connector: BaseConnector,
     table: str,
     keys: list[str],
-    sums: list[str],
+    sums: dict[str, str],
     rows: RowWindow | None = None,
 ) -> TableTotals:
+    """Counts and totals of one side. ``sums`` maps each total's label to this side's column."""
     stats = _run_query(
         f"count the rows and keys of {table}", connector.get_key_stats, table, keys, rows
     )
     totals = TableTotals(table=table, **stats)
     if sums:
-        totals.sums = _run_query(
-            f"sum the columns of {table}", connector.get_column_sums, table, sums, rows
+        fetched = _run_query(
+            f"sum the columns of {table}",
+            connector.get_column_sums, table, list(dict.fromkeys(sums.values())), rows,
         )
+        totals.sums = {label: fetched[column] for label, column in sums.items()}
     return totals
 
 
@@ -442,7 +527,17 @@ def _findings(result: ReconcileResult) -> list[dict]:
     source, target = result.source, result.target
     findings: list[dict] = []
 
-    if source.row_count != target.row_count:
+    if result.rollup:
+        # One target row per source key; rows with a NULL key have none to match.
+        expected, keyed_rows = source.distinct_keys, target.row_count - target.null_keys
+        if expected != keyed_rows:
+            findings.append(_finding(
+                result, ROW_COUNT_MISMATCH,
+                f"Rows differ from the distinct {_key_label(result.key_columns)} values of "
+                f"{source.table}: {expected:,} -> {keyed_rows:,} ({keyed_rows - expected:+,})",
+                metric=METRIC_ROW_COUNT, baseline=expected, current=keyed_rows,
+            ))
+    elif source.row_count != target.row_count:
         findings.append(_finding(
             result, ROW_COUNT_MISMATCH,
             f"Row count differs from {source.table}: {source.row_count:,} -> "
@@ -453,13 +548,19 @@ def _findings(result: ReconcileResult) -> list[dict]:
     if result.key_columns:
         key_label = _key_label(result.key_columns)
         if target.duplicate_keys:
+            # The source of a rollup repeats its keys by design, so none are expected.
+            expected_duplicates = EXPECTED_ROLLUP_DUPLICATES if result.rollup else (
+                source.duplicate_keys
+            )
+            compared_with = "a rollup has one row per key" if result.rollup else (
+                f"{source.table} has {source.duplicate_keys:,}"
+            )
             findings.append(_finding(
                 result, DUPLICATE_KEYS,
                 f"{target.duplicate_keys:,} {key_label} values appear more than once "
-                f"({target.duplicate_rows:,} extra rows); {source.table} has "
-                f"{source.duplicate_keys:,}",
+                f"({target.duplicate_rows:,} extra rows); {compared_with}",
                 column=key_label, metric=METRIC_DUPLICATE_KEYS,
-                baseline=source.duplicate_keys, current=target.duplicate_keys,
+                baseline=expected_duplicates, current=target.duplicate_keys,
             ))
         if result.missing_keys:
             findings.append(_finding(

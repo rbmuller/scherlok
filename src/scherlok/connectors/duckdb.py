@@ -195,9 +195,10 @@ class DuckDBConnector(BaseConnector):
         *,
         freshness_column: str | None = None,
         after: date | datetime | str | None = None,
+        until: datetime | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Calculate column statistics in one query per chunk of columns."""
-        if freshness_column is not None or after is not None:
+        if freshness_column is not None or after is not None or until is not None:
             self._conn.execute(SET_UTC_SESSION_SQL)
             return BaseConnector.get_table_stats(
                 self,
@@ -205,6 +206,7 @@ class DuckDBConnector(BaseConnector):
                 columns,
                 freshness_column=freshness_column,
                 after=after,
+                until=until,
             )
         result: dict[str, dict] = {}
         quoted_table = self._quote_listed_table(table)
@@ -286,9 +288,11 @@ class DuckDBConnector(BaseConnector):
         self._conn.execute(SET_UTC_SESSION_SQL)
         return super().get_latest_timestamp(table, column, data_type)
 
-    def get_latest_increment_timestamp(self, table: str, column: str, data_type: object) -> Any:
+    def get_latest_increment_timestamp(
+        self, table: str, column: str, data_type: object, until: datetime
+    ) -> Any:
         self._conn.execute(SET_UTC_SESSION_SQL)
-        return super().get_latest_increment_timestamp(table, column, data_type)
+        return super().get_latest_increment_timestamp(table, column, data_type, until)
 
     def _latest_value(self, quoted_column: str) -> str:
         return f"CAST(MAX({quoted_column}) AS TIMESTAMP)"

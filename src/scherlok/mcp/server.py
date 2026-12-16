@@ -27,7 +27,12 @@ from scherlok.alerter.exitcode import FAIL_ON_CRITICAL, fails_gate, normalize_fa
 from scherlok.config import ENV_CONNECTION, ScherlokConfig
 from scherlok.connectors import get_connector
 from scherlok.connectors.base import BaseConnector
-from scherlok.reconcile import reconcile_tables, validate_reconcile_args, validate_window
+from scherlok.reconcile import (
+    reconcile_tables,
+    split_columns,
+    validate_reconcile_args,
+    validate_window,
+)
 from scherlok.runs import (
     COMMAND_CHECK,
     COMMAND_VERIFY,
@@ -386,6 +391,7 @@ def reconcile(
     window_column: str | None = None,
     since: str | None = None,
     until: str | None = None,
+    rollup: bool = False,
 ) -> dict[str, Any]:
     """Check that an output table adds up against the input it was built from.
 
@@ -404,17 +410,32 @@ def reconcile(
     date, not a load time), with `since` (included) and optionally `until`
     (excluded), such as "2026-12-15" and "2026-12-16". Every check then reads
     only those rows. The bounds are bound as query parameters.
+
+    A column the two tables name differently is given as "source=target" in
+    `key_columns`, `sum_columns` or `window_column`: "amount=gross_amount".
+
+    When `target` is an aggregate with one row per key of `source` (orders
+    built from line items), pass `rollup=True` with `key_columns`: its rows
+    are then compared with the source's distinct keys, not with its rows.
     """
-    keys, sums = validate_reconcile_args(source, target, key_columns, sum_columns, tolerance)
+    keys, sums = validate_reconcile_args(
+        source, target, key_columns, sum_columns, tolerance, rollup
+    )
     window = validate_window(window_column, since, until)
     connector = _connect()
     select_tables([source, target], connector.list_tables())
-    window_columns = [window.column] if window else []
-    for table in (source, target):
-        _require_columns(connector, table, [*keys, *sums, *window_columns])
+    sides = zip(
+        (source, target),
+        split_columns(keys),
+        split_columns(sums),
+        ([window.columns.source], [window.columns.target]) if window else ([], []),
+        strict=True,
+    )
+    for table, key_names, sum_names, window_names in sides:
+        _require_columns(connector, table, [*key_names, *sum_names, *window_names])
     result = reconcile_tables(
         connector, source, target,
-        key_columns=keys, sum_columns=sums, tolerance=tolerance, window=window,
+        key_columns=keys, sum_columns=sums, tolerance=tolerance, window=window, rollup=rollup,
     )
     payload = result.to_dict()
     payload["truncated"] = len(payload[ANOMALIES_KEY]) > MAX_ANOMALIES
