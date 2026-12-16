@@ -47,20 +47,27 @@ def detect_freshness_anomalies(
     expected_hours = max(stored_hours, FRESHNESS_MIN_HOURS)
     ratio = current_hours / expected_hours
     basis = f"; based on {column}" if source == SOURCE_COLUMN else ""
+    if stored_hours < FRESHNESS_MIN_HOURS:
+        expectation = (
+            f"usual age ~{stored_hours:.1f}h; "
+            f"{ratio:.1f}x the {FRESHNESS_MIN_HOURS:.1f}h minimum"
+        )
+    else:
+        expectation = f"expected ~{stored_hours:.1f}h, {ratio:.1f}x overdue"
 
     if ratio >= FRESHNESS_CRITICAL_MULTIPLIER:
         anomaly_type = FRESHNESS_CRITICAL
         severity = Severity.CRITICAL
         message = (
             f"Table has not been updated for {current_hours:.1f}h "
-            f"(expected ~{stored_hours:.1f}h, {ratio:.1f}x overdue{basis})"
+            f"({expectation}{basis})"
         )
     elif ratio >= FRESHNESS_WARNING_MULTIPLIER:
         anomaly_type = FRESHNESS_STALE
         severity = Severity.WARNING
         message = (
             f"Table update delayed: {current_hours:.1f}h since last update "
-            f"(expected ~{stored_hours:.1f}h, {ratio:.1f}x overdue{basis})"
+            f"({expectation}{basis})"
         )
     else:
         return anomalies

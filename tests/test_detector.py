@@ -201,7 +201,7 @@ class TestFreshnessDetector:
         assert anomalies[0]["type"] == "freshness_critical"
         assert anomalies[0]["severity"] == Severity.CRITICAL
         # The message and baseline show the age that was really stored.
-        assert "expected ~0.8h" in anomalies[0]["message"]
+        assert "usual age ~0.8h; 24.8x the 1.0h minimum" in anomalies[0]["message"]
         assert anomalies[0]["baseline"] == 0.83
 
     def test_no_anomaly_when_frequent_table_age_grows_within_the_floor(self):
