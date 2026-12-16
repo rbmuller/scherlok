@@ -135,7 +135,11 @@ def test_resolve_duckdb_profile_relative_to_the_project(tmp_path):
         tmp_path, "      type: duckdb\n      path: warehouse.duckdb\n"
     )
     conn = resolve_connection_string(project, profiles_dir=profiles)
-    assert conn == f"duckdb:///{(project / 'warehouse.duckdb').resolve()}"
+    from urllib.parse import quote
+
+    assert (
+        conn == f"duckdb:///{quote((project / 'warehouse.duckdb').resolve().as_posix(), safe='/')}"
+    )
 
 
 def test_resolve_duckdb_in_memory_raises(tmp_path):
@@ -144,7 +148,6 @@ def test_resolve_duckdb_in_memory_raises(tmp_path):
     )
     with pytest.raises(ProfileResolutionError, match="in-memory"):
         resolve_connection_string(project, profiles_dir=profiles)
-
 
 
 def test_resolve_duckdb_path_survives_url_characters(tmp_path):
@@ -159,3 +162,16 @@ def test_resolve_duckdb_path_survives_url_characters(tmp_path):
 
     expected = (project / "build #2" / "wh.duckdb").resolve()
     assert DuckDBConnector(conn)._database_path().replace("//", "/", 1) == expected.as_posix()
+
+
+def test_resolve_duckdb_profile_with_schema(tmp_path):
+    from scherlok.connectors.duckdb import DuckDBConnector
+    from scherlok.service import connection_scope
+
+    project, profiles = _project_with_profile(
+        tmp_path, "      type: duckdb\n      path: warehouse.duckdb\n      schema: 'Dev space'\n"
+    )
+    conn = resolve_connection_string(project, profiles_dir=profiles)
+    assert conn.endswith("/@schema/Dev%20space")
+    assert DuckDBConnector(conn).schema == "Dev space"
+    assert connection_scope(conn).endswith("/@schema/Dev%20space")

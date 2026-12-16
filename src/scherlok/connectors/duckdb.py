@@ -1,5 +1,6 @@
 """DuckDB connector using duckdb."""
 
+import re
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
@@ -27,9 +28,8 @@ from scherlok.connectors.base import (
     RelationNamespace,
     quote_ansi_identifier,
 )
+from scherlok.duckdb_url import MAIN_SCHEMA, SCHEMA_PATH_MARKER
 
-# The only schema `list_tables` reads.
-MAIN_SCHEMA = "main"
 # A TIMESTAMPTZ value needs pytz to reach Python, which Scherlok doesn't
 # install; cast to TIMESTAMP in a UTC session, it arrives as UTC wall time.
 SET_UTC_SESSION_SQL = "SET TimeZone = 'UTC'"
@@ -60,6 +60,13 @@ class DuckDBConnector(BaseConnector):
     def __init__(self, connection_string: str) -> None:
         super().__init__(connection_string)
         self._conn: Any = None
+        path = urlparse(connection_string).path
+        _, marker, schema = path.rpartition(SCHEMA_PATH_MARKER)
+        self._schema = unquote(schema) if marker else None
+
+    @property
+    def schema(self) -> str:
+        return self._schema or MAIN_SCHEMA
 
     def connect(self) -> bool:
         """Validate and establish connection to DuckDB."""
@@ -86,7 +93,11 @@ class DuckDBConnector(BaseConnector):
                 f"Invalid duckdb URL: {self.connection_string!r}. "
                 "Use 'duckdb:///path/to/file.db' or 'duckdb:///:memory:'."
             )
-        return unquote(parsed.path)
+        path, marker, _ = parsed.path.rpartition(SCHEMA_PATH_MARKER)
+        decoded = unquote(path if marker else parsed.path)
+        if re.match(r"^/+[A-Za-z]:[/\\]", decoded):
+            decoded = decoded.lstrip("/")
+        return decoded
 
     @staticmethod
     def _classify_error(message: str) -> str:
@@ -107,9 +118,7 @@ class DuckDBConnector(BaseConnector):
         """Quote a DuckDB identifier."""
         return quote_ansi_identifier(identifier)
 
-    def _fetch_one(
-        self, sql: str, parameters: Sequence[Any] | None = None
-    ) -> dict[str, Any]:
+    def _fetch_one(self, sql: str, parameters: Sequence[Any] | None = None) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
         cursor = (
             self._conn.execute(sql, parameters)
@@ -120,17 +129,17 @@ class DuckDBConnector(BaseConnector):
         return dict(zip(names, cursor.fetchone(), strict=True))
 
     def namespace(self) -> RelationNamespace:
-        """The main schema. The database is left unknown: dbt-duckdb names it
+        """The selected schema. The database is left unknown: dbt-duckdb names it
         after the file or an attach alias, which the path alone can't tell."""
-        return RelationNamespace(schema=MAIN_SCHEMA)
+        return RelationNamespace(schema=self.schema)
 
     def list_tables(self) -> list[str]:
-        """List all tables and views in the main schema."""
+        """List all tables and views in the selected schema."""
         rows = self._conn.execute(
             "SELECT table_name FROM information_schema.tables "
             "WHERE table_schema = ? AND table_type IN ('BASE TABLE', 'VIEW') "
             "ORDER BY table_name",
-            [MAIN_SCHEMA],
+            [self.schema],
         ).fetchall()
         return [row[0] for row in rows]
 
@@ -147,7 +156,7 @@ class DuckDBConnector(BaseConnector):
             "FROM information_schema.columns "
             "WHERE table_schema = ? AND table_name = ? "
             "ORDER BY ordinal_position",
-            (MAIN_SCHEMA, table),
+            (self.schema, table),
         ).fetchall()
         return [
             {
@@ -266,11 +275,18 @@ class DuckDBConnector(BaseConnector):
 
         return result
 
+    def _quote_listed_table(self, table: str) -> str:
+        return self._quote_name_parts((self.schema, table))
+
+    def _table_name_parts(self, table: str) -> list[str]:
+        parts = super()._table_name_parts(table)
+        return [self.schema, *parts] if len(parts) == 1 else parts
+
     def _parameter_placeholder(self, index: int = 0) -> str:
         return self.PARAMETER_PLACEHOLDER
 
     def _default_schema(self) -> str:
-        return MAIN_SCHEMA
+        return self.schema
 
     def _catalog_match(self, field: str, placeholder: str) -> str:
         """DuckDB resolves names without regard to case, so the catalog lookup does too."""

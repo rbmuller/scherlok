@@ -309,3 +309,41 @@ def test_get_table_stats_chunks_wide_tables(connector):
 
 def test_get_last_modified_returns_none(connector):
     assert connector.get_last_modified("orders") is None
+
+
+def test_file_schemas_are_profiled_separately(tmp_path):
+    from urllib.parse import quote
+
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+    from scherlok.service import connection_scope
+
+    path = tmp_path / "warehouse #1.duckdb"
+    with duckdb.connect(str(path)) as db:
+        db.execute('CREATE SCHEMA "Dev space"')
+        db.execute("CREATE TABLE main.items (id INTEGER)")
+        db.execute('CREATE TABLE "Dev space".items (id INTEGER, value DOUBLE)')
+        db.execute("INSERT INTO main.items VALUES (1)")
+        db.execute('INSERT INTO "Dev space".items VALUES (1, 2.0), (2, 4.0)')
+        db.execute('CREATE TABLE "Dev space"."a.b" (id INTEGER)')
+
+    base = f"duckdb:///{quote(path.as_posix(), safe='/')}"
+    dev_url = f"{base}/@schema/{quote('Dev space', safe='')}"
+    assert connection_scope(base) != connection_scope(dev_url)
+    main = DuckDBConnector(base)
+    dev = DuckDBConnector(dev_url)
+    try:
+        assert main.connect() and dev.connect()
+        assert main.list_tables() == ["items"]
+        assert dev.list_tables() == ["a.b", "items"]
+        assert dev.namespace().schema == "Dev space"
+        assert dev.get_row_count("items") == 2
+        assert main.get_row_count("items") == 1
+        assert [c["name"] for c in dev.get_columns("items")] == ["id", "value"]
+        assert dev.get_column_stats("items", "value")["mean"] == 3
+        assert dev.get_table_stats("a.b", dev.get_columns("a.b"))["id"]["null_count"] == 0
+        assert dev.get_column_type("items", "value") == "DOUBLE"
+    finally:
+        main.close()
+        dev.close()

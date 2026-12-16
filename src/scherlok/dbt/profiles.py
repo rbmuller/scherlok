@@ -15,6 +15,8 @@ from typing import Any
 from urllib.parse import quote
 
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
+from scherlok.duckdb_url import MAIN_SCHEMA as DUCKDB_DEFAULT_SCHEMA
+from scherlok.duckdb_url import SCHEMA_PATH_MARKER
 
 ENV_VAR_PATTERN = re.compile(
     r"""\{\{\s*env_var\(\s*['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]*)['"])?\s*\)\s*\}\}"""
@@ -58,18 +60,14 @@ def resolve_connection_string(
     project_path = Path(project_dir)
     project_yml_path = project_path / "dbt_project.yml"
     if not project_yml_path.is_file():
-        raise ProfileResolutionError(
-            f"dbt_project.yml not found at {project_yml_path}."
-        )
+        raise ProfileResolutionError(f"dbt_project.yml not found at {project_yml_path}.")
 
     with project_yml_path.open("r", encoding="utf-8") as f:
         project_yml = yaml.safe_load(f) or {}
 
     profile_name = project_yml.get("profile")
     if not profile_name:
-        raise ProfileResolutionError(
-            f"`profile:` key missing from {project_yml_path}."
-        )
+        raise ProfileResolutionError(f"`profile:` key missing from {project_yml_path}.")
 
     profiles_path = _resolve_profiles_path(profiles_dir)
     if not profiles_path.is_file():
@@ -83,9 +81,7 @@ def resolve_connection_string(
 
     profile = profiles_yml.get(profile_name)
     if not profile:
-        raise ProfileResolutionError(
-            f"Profile '{profile_name}' not found in {profiles_path}."
-        )
+        raise ProfileResolutionError(f"Profile '{profile_name}' not found in {profiles_path}.")
 
     chosen_target = target or profile.get("target")
     if not chosen_target:
@@ -160,9 +156,7 @@ def _postgres_connection_string(output: dict) -> str:
     port = output.get("port", 5432)
     dbname = output.get("dbname") or output.get("database", "")
     if not user or not dbname:
-        raise ProfileResolutionError(
-            "Postgres profile missing required fields: user, dbname."
-        )
+        raise ProfileResolutionError("Postgres profile missing required fields: user, dbname.")
     auth = f"{user}:{password}@" if password else f"{user}@"
     url = f"postgresql://{auth}{host}:{port}/{dbname}"
     # The target's schema, so the models dbt builds there are the tables Scherlok
@@ -178,9 +172,7 @@ def _bigquery_connection_string(output: dict) -> str:
     project = output.get("project") or output.get("database", "")
     dataset = output.get("dataset") or output.get("schema", "")
     if not project or not dataset:
-        raise ProfileResolutionError(
-            "BigQuery profile missing required fields: project, dataset."
-        )
+        raise ProfileResolutionError("BigQuery profile missing required fields: project, dataset.")
     return f"bigquery://{project}/{dataset}"
 
 
@@ -202,9 +194,7 @@ def _mysql_connection_string(output: dict) -> str:
     port = output.get("port", 3306)
     database = output.get("database") or output.get("schema", "")
     if not user or not database:
-        raise ProfileResolutionError(
-            "MySQL profile missing required fields: user, database."
-        )
+        raise ProfileResolutionError("MySQL profile missing required fields: user, database.")
     auth = f"{user}:{password}@" if password else f"{user}@"
     return f"mysql://{auth}{host}:{port}/{database}"
 
@@ -222,4 +212,8 @@ def _duckdb_connection_string(output: dict, project_dir: Path) -> str:
         database = (project_dir / database).resolve()
     # Percent-encoded, since the connector reads the path back from a URL: a
     # `#` or `?` in a folder name would end it early.
-    return f"duckdb:///{quote(database.as_posix(), safe='/')}"
+    url = f"duckdb:///{quote(database.as_posix(), safe='/')}"
+    schema = output.get("schema") or ""
+    if schema and schema != DUCKDB_DEFAULT_SCHEMA:
+        url += f"{SCHEMA_PATH_MARKER}{quote(schema, safe='')}"
+    return url

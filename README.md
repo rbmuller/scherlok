@@ -418,6 +418,9 @@ scherlok connect mysql://user:pass@host:3306/dbname
 # DuckDB
 pip install scherlok[duckdb]
 scherlok connect duckdb:///path/to/file.db
+# Select a non-default schema (URL-encode special characters in its name):
+scherlok connect duckdb:///path/to/file.db/@schema/dev
+# dbt-duckdb profiles also use the target schema automatically.
 ```
 
 The connection string names the dataset or schema, and every table in it is monitored. To monitor only some, name them when you connect: `scherlok connect bigquery://project-id/dataset-name --table orders --table customers`. 📖 [Choosing the tables →](https://rbmuller.github.io/scherlok/getting-started/#choosing-the-tables)
