@@ -309,3 +309,75 @@ def test_get_table_stats_chunks_wide_tables(connector):
 
 def test_get_last_modified_returns_none(connector):
     assert connector.get_last_modified("orders") is None
+
+
+@pytest.mark.parametrize("url", ["duckdb://md:my_db", "duckdb:///md:my_db"])
+def test_motherduck_profiles_without_network(monkeypatch, url):
+    import duckdb
+
+    from scherlok.connectors import get_connector
+    from scherlok.service import connection_scope
+
+    local = duckdb.connect(":memory:")
+    local.execute("CREATE TABLE orders AS SELECT 1 AS id")
+    calls = []
+
+    def connect(path):
+        calls.append(path)
+        return local
+
+    monkeypatch.setenv("motherduck_token", "example-only")
+    monkeypatch.setattr(duckdb, "connect", connect)
+    connector = get_connector(url)
+    try:
+        assert connector.connect()
+        assert calls == ["md:my_db"]
+        assert connector.list_tables() == ["orders"]
+        assert connector.get_row_count("orders") == 1
+        assert connection_scope(url) == "duckdb:///md:my_db"
+        assert connection_scope(url) != connection_scope("duckdb://md:other")
+    finally:
+        local.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "duckdb://md:my_db",
+        "duckdb://md:my_db?motherduck_token=secret",
+        "duckdb:///md:my_db%3Fmotherduck_token=secret",
+        "duckdb://md:my_db#secret",
+        "duckdb://md:my_db/path",
+        "duckdb:///md:",
+    ],
+)
+def test_motherduck_rejects_missing_token_or_invalid_url(monkeypatch, url):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    monkeypatch.setattr(duckdb, "connect", lambda *_: pytest.fail("unexpected connection"))
+    if url == "duckdb://md:my_db":
+        monkeypatch.delenv("motherduck_token", raising=False)
+    else:
+        monkeypatch.setenv("motherduck_token", "example-only")
+    connector = DuckDBConnector(url)
+    assert not connector.connect()
+    assert "motherduck_token" in connector.last_error
+    assert "secret" not in connector.last_error
+
+
+def test_motherduck_driver_error_does_not_expose_token(monkeypatch):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    def fail(path):
+        raise duckdb.Error("driver error containing example-secret")
+
+    monkeypatch.setenv("motherduck_token", "example-secret")
+    monkeypatch.setattr(duckdb, "connect", fail)
+    connector = DuckDBConnector("duckdb://md:my_db")
+    assert not connector.connect()
+    assert "motherduck_token" in connector.last_error
+    assert "example-secret" not in connector.last_error

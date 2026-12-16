@@ -932,6 +932,10 @@ def connection_scope(connection_string: str | None) -> str | None:
     """
     if not connection_string or "://" not in connection_string:
         return None
+    # In a MotherDuck URL the colon introduces a database name, not a port.
+    motherduck = re.fullmatch(r"duckdb:///?md:([A-Za-z0-9_-]+)", connection_string, re.I)
+    if motherduck:
+        return "duckdb:///md:" + motherduck[1]
     parts = urlsplit(connection_string)
     if _at_sign_after_host(parts):
         return None

@@ -1,5 +1,7 @@
 """DuckDB connector using duckdb."""
 
+import os
+import re
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
@@ -53,7 +55,7 @@ NUMERIC_DATA_TYPES = {
 
 
 class DuckDBConnector(BaseConnector):
-    """Connector for local DuckDB databases."""
+    """Connector for local DuckDB and MotherDuck databases."""
 
     INCREMENT_PARAMETER_PLACEHOLDER = "?"
 
@@ -64,9 +66,19 @@ class DuckDBConnector(BaseConnector):
     def connect(self) -> bool:
         """Validate and establish connection to DuckDB."""
         try:
-            self._conn = duckdb.connect(self._database_path())
+            path = self._database_path()
+            if path.startswith("md:") and not os.getenv("motherduck_token", "").strip():
+                self._last_error = "Set motherduck_token in the environment."
+                return False
+            self._conn = duckdb.connect(path)
             return True
+        except ValueError as exc:
+            self._last_error = str(exc)
+            return False
         except duckdb.Error as exc:
+            if path.startswith("md:"):
+                self._last_error = "Check motherduck_token and MotherDuck access."
+                return False
             self._last_error = self._classify_error(str(exc))
             return False
 
@@ -79,11 +91,21 @@ class DuckDBConnector(BaseConnector):
     def _database_path(self) -> str:
         """Return the DuckDB database path from a duckdb:// connection string."""
         parsed = urlparse(self.connection_string)
+        if parsed.scheme == "duckdb" and (
+            parsed.netloc.lower().startswith("md:") or parsed.path.lower().startswith("/md:")
+        ):
+            # Allow only a database name. Never forward URL credentials to DuckDB.
+            match = re.fullmatch(r"duckdb:///?md:([A-Za-z0-9_-]+)", self.connection_string, re.I)
+            if not match:
+                raise ValueError(
+                    "Use duckdb://md:database and set motherduck_token in the environment."
+                )
+            return "md:" + match[1]
         if parsed.netloc == ":memory:" or parsed.path == "/:memory:":
             return ":memory:"
         if parsed.scheme == "duckdb" and parsed.netloc:
             raise ValueError(
-                f"Invalid duckdb URL: {self.connection_string!r}. "
+                "Invalid duckdb URL. "
                 "Use 'duckdb:///path/to/file.db' or 'duckdb:///:memory:'."
             )
         return unquote(parsed.path)
