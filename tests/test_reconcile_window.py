@@ -369,10 +369,13 @@ MIDNIGHT = datetime(2026, 12, 11, tzinfo=UTC)
         ("2026-12-11T00:00:00.25Z", "TIMESTAMP", MIDNIGHT + timedelta(milliseconds=250)),
         ("2026-12-11 00:00:00.123456789+00:00", "TIMESTAMP", MIDNIGHT.replace(microsecond=123456)),
         ("2026-12-10T21:00:00-03:00", "timestamp with time zone", MIDNIGHT),
+        ("2026-12-11", "timestamp(3) without time zone", MIDNIGHT),
         ("42", "bigint", 42),
         ("42", "INT64", 42),
         ("-7", "NUMBER", -7),
         ("1.50", "DECIMAL(12,2)", Decimal("1.50")),
+        ("1.50", "numeric(12,2)", Decimal("1.50")),
+        ("r1", "character varying(20)", "r1"),
         ("1e3", "double precision", Decimal("1e3")),
         ("2026-12-11", "character varying", "2026-12-11"),
         ("r1", "VARCHAR", "r1"),
@@ -406,7 +409,15 @@ def test_parse_window_value_refuses_text_the_type_cannot_hold(text, column_type)
         parse_window_value(text, column_type, "until", "day")
 
 
-@pytest.mark.parametrize("column_type", ["boolean", "JSON", "ARRAY<INT64>", "TIME", "bytea"])
+@pytest.mark.parametrize(
+    "column_type",
+    [
+        "boolean", "JSON", "TIME", "bytea", "interval",
+        # A list or struct of a supported type is not one.
+        "ARRAY<INT64>", "ARRAY<STRING>", "VARCHAR[]", "date[]", "timestamp with time zone[]",
+        "STRUCT(a VARCHAR)", "STRUCT<day DATE>", "MAP(VARCHAR, INTEGER)", "ARRAY",
+    ],
+)
 def test_parse_window_value_refuses_other_column_types(column_type):
     with pytest.raises(ValueError, match="Can't put a window on day"):
         parse_window_value("1", column_type, "since", "day")

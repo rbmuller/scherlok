@@ -51,9 +51,9 @@ scherlok reconcile --source raw.orders --target mart.orders --key order_id --sum
     Any other type is refused. A timestamp without a zone is read as UTC. In a column without a time zone it is compared with the values as they are stored.
 
 - **The bounds are never written into the SQL.** They are bound as query parameters, so a quote in a bound is only a character. There is no free-form `--where`.
-- **One more query per table** reads the column's type from `information_schema`, before any table is read.
+- **One more query per table** reads the column's type from the database's catalog, before any table is read.
 
-A scheduler passes the dates: in Airflow, `--since {{ ds }} --until {{ next_ds }}`.
+A scheduler passes the dates: in Airflow, `--since {{ data_interval_start | ds }} --until {{ data_interval_end | ds }}`.
 
 ## Output
 

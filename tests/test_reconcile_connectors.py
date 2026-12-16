@@ -446,17 +446,23 @@ def test_a_percent_sign_in_a_name_is_doubled_only_for_percent_placeholders(
     assert sql.upper().count("GROWTH_%%" if doubled else "GROWTH_%") == 3
 
 
-def test_postgres_looks_up_a_column_type_in_the_named_schema():
-    connector, _ = _postgres([{"column_type": "date"}, {"column_type": None}])
+def test_postgres_looks_up_a_column_type_in_pg_catalog():
+    """Not information_schema, which has no materialized views."""
+    connector, _ = _postgres(
+        [{"column_type": "timestamp(3) with time zone"}, {"column_type": None}]
+    )
 
-    assert connector.get_column_type("raw.orders", "day") == "date"
+    assert connector.get_column_type("raw.orders", "day") == "timestamp(3) with time zone"
     assert connector.get_column_type("orders", "day") is None
 
     (sql, qualified), (_, unqualified) = _calls(connector)
-    assert sql == (
-        "SELECT MAX(data_type) AS column_type FROM information_schema.columns "
-        "WHERE table_schema = %s AND table_name = %s AND column_name = %s"
+    assert sql.startswith(
+        "SELECT MAX(pg_catalog.format_type(a.atttypid, a.atttypmod)) AS column_type "
+        "FROM pg_catalog.pg_attribute AS a "
     )
+    assert "n.nspname = %s AND c.relname = %s AND a.attname = %s" in sql
+    assert "a.attnum > 0 AND NOT a.attisdropped" in sql
+    assert "information_schema" not in sql
     assert qualified == ["raw", "orders", "day"]
     assert unqualified == ["public", "orders", "day"]
 

@@ -39,7 +39,7 @@ _KEY_ROWS = "key_rows"
 _UNMATCHED_KEYS = "unmatched_keys"
 _SUM_ALIAS = "sum_{}"
 _LATEST_ALIAS = "latest"
-_COLUMN_TYPE = "column_type"
+COLUMN_TYPE = "column_type"
 # The catalog every dialect here has, and the fields that name one column in it.
 _ANSI_COLUMNS_VIEW = "information_schema.columns"
 _CATALOG_FIELDS = ("table_schema", "table_name", "column_name")
@@ -402,9 +402,9 @@ class BaseConnector(ABC):
             for index, field in enumerate(_CATALOG_FIELDS)
         )
         row = self._fetch_one(
-            f"SELECT MAX(data_type) AS {_COLUMN_TYPE} FROM {view} WHERE {matches}", tuple(names)
+            f"SELECT MAX(data_type) AS {COLUMN_TYPE} FROM {view} WHERE {matches}", tuple(names)
         )
-        return row[_COLUMN_TYPE]
+        return row[COLUMN_TYPE]
 
     def _column_lookup(self, table: str, column: str) -> tuple[str, str, str, str]:
         """The catalog view, then the schema, table and column names to look up in it."""

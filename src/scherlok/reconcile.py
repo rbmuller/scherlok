@@ -80,6 +80,8 @@ WINDOW_UNTIL_KEY = "until"
 # Substrings that mark a text column in every dialect: varchar, character
 # varying, text, string, nchar.
 TEXT_TYPE_MARKERS = ("char", "text", "string")
+# A list or a struct of a supported type is not one: `VARCHAR[]`, `ARRAY<DATE>`.
+NESTED_TYPE_MARKERS = ("[", "<", "array", "list", "struct", "map", "union")
 WINDOW_TYPES_HINT = "a date, a timestamp, a number or text"
 UTC_SUFFIX = "z"
 UTC_OFFSET = "+00:00"
@@ -238,19 +240,20 @@ def parse_window_value(text: str, column_type: str, bound: str, column: str) -> 
     other type.
     """
     normalized = column_type.strip().lower()
-    try:
-        if normalized == DATE_TYPE:
-            return date.fromisoformat(text.strip())
-        if normalized.startswith(TEMPORAL_TYPE_PREFIXES):
-            return _parse_timestamp(text)
-        if is_numeric_type(column_type):
-            return _parse_number(text)
-    except (ValueError, InvalidOperation) as exc:
-        raise ValueError(
-            f"Invalid {bound} value {text!r} for {column}, a {column_type} column."
-        ) from exc
-    if any(marker in normalized for marker in TEXT_TYPE_MARKERS):
-        return text
+    if not any(marker in normalized for marker in NESTED_TYPE_MARKERS):
+        try:
+            if normalized == DATE_TYPE:
+                return date.fromisoformat(text.strip())
+            if normalized.startswith(TEMPORAL_TYPE_PREFIXES):
+                return _parse_timestamp(text)
+            if is_numeric_type(column_type):
+                return _parse_number(text)
+        except (ValueError, InvalidOperation) as exc:
+            raise ValueError(
+                f"Invalid {bound} value {text!r} for {column}, a {column_type} column."
+            ) from exc
+        if any(marker in normalized for marker in TEXT_TYPE_MARKERS):
+            return text
     raise ValueError(
         f"Can't put a window on {column}: its type is {column_type}. "
         f"Use {WINDOW_TYPES_HINT} column."
