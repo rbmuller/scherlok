@@ -534,3 +534,28 @@ def test_a_window_column_one_table_lacks_stops_before_any_table_is_read(make_con
         reconcile_tables(connector, "raw.orders", "mart.orders", window=WINDOW)
 
     assert len(_calls(connector)) == TYPE_LOOKUPS
+
+
+# ----- rollup (#165): same queries, another comparison --------------------------------
+
+# Source: 30 rows over 10 keys. Target: one row per key.
+ROLLUP_ROWS = [
+    {"table_rows": 30, "distinct_keys": 10, "duplicate_keys": 10, "keyed_rows": 30},
+    {"table_rows": 10, "distinct_keys": 10, "duplicate_keys": 0, "keyed_rows": 10},
+    {"unmatched_keys": 0},
+    {"unmatched_keys": 0},
+]
+
+
+def test_rollup_compares_target_rows_with_source_keys_using_the_same_queries(make_connector):
+    plain, plain_executed = make_connector(ROLLUP_ROWS)
+    rolled, rolled_executed = make_connector(ROLLUP_ROWS)
+
+    same_grain = reconcile_tables(plain, "raw.lines", "mart.orders", key_columns=["order_id"])
+    rollup = reconcile_tables(
+        rolled, "raw.lines", "mart.orders", key_columns=["order_id"], rollup=True
+    )
+
+    assert [a["type"] for a in same_grain.anomalies] == [ROW_COUNT_MISMATCH]
+    assert rollup.passed and rollup.to_dict()["rollup"] is True
+    assert rolled_executed() == plain_executed()

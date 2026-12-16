@@ -28,6 +28,22 @@ Every finding is CRITICAL, and any finding exits 1: an output that doesn't add u
 
 The source and the target must be the same database in this version. Comparing across connections and a config file of many table pairs are follow-ups.
 
+## A target with one row per key
+
+A mart often holds one row per key of its source: orders built from line items, daily totals built from payments. Its row count never equals the source's, so a plain reconcile always reports `row_count_mismatch`. `--rollup` says the target is such an aggregate:
+
+```bash
+scherlok reconcile --source raw.line_items --target mart.orders \
+  --key order_id --sum amount --rollup
+```
+
+- **Row count:** the target's rows are compared with the source's distinct keys, not with its rows.
+- **A key repeated in the target** is still `duplicate_keys`: an aggregate has one row per key. A key the source repeats is expected, and the finding's `baseline` is 0.
+- **Missing and extra keys and totals** are compared as always. They already compare distinct keys and sums.
+- **Rows with a NULL key** stay out of the count on both sides, since they have no key to match. They are still counted in `null_keys`, and the totals still include them.
+
+`--rollup` needs `--key`, and works together with a window.
+
 ## A window of rows
 
 On a partitioned or append-only table, only the latest load is in question, and reading every partition on every run is slow and, on BigQuery, billed. A window limits every check to a range of rows, on both tables:
@@ -69,6 +85,7 @@ The text output puts the two tables side by side (rows, NULL keys, distinct keys
   "key": ["order_id"],
   "sum": ["amount"],
   "tolerance": 0.001,
+  "rollup": false,
   "window": null,
   "missing_keys": 0,
   "extra_keys": 0,
@@ -93,7 +110,7 @@ The text output puts the two tables side by side (rows, NULL keys, distinct keys
 }
 ```
 
-The `anomalies` above are cut to one; the run also reports `row_count_mismatch` and `sum_mismatch`. Each finding carries the [structured fields](ci-cd.md#structured-anomaly-fields) every anomaly has. `baseline` is the source's value and `current` the target's, except for `missing_keys` and `extra_keys`, where `current` is the number of keys without a match and `baseline` is the 0 expected. `duplicate_rows` counts the rows beyond the first for each key; with `--key` absent, the key fields are `null`. With a window, `window` holds its column on each side and the bounds as given: `{"source_column": "order_date", "target_column": "order_date", "since": "2026-12-15", "until": "2026-12-16"}`.
+The `anomalies` above are cut to one; the run also reports `row_count_mismatch` and `sum_mismatch`. Each finding carries the [structured fields](ci-cd.md#structured-anomaly-fields) every anomaly has. `baseline` is the source's value and `current` the target's, except for `missing_keys` and `extra_keys`, where `current` is the number of keys without a match and `baseline` is the 0 expected. `duplicate_rows` counts the rows beyond the first for each key; with `--key` absent, the key fields are `null`. `rollup` is true for a run with `--rollup`, where the `row_count_mismatch` finding compares the source's distinct keys (`baseline`) with the target's rows that have a key (`current`). With a window, `window` holds its column on each side and the bounds as given: `{"source_column": "order_date", "target_column": "order_date", "since": "2026-12-15", "until": "2026-12-16"}`.
 
 **Exit code:** 1 on any finding, or on an error such as a missing connection, an unknown table or column, or an invalid flag; 0 otherwise.
 
@@ -121,4 +138,4 @@ With [a window](#a-window-of-rows), every one of those queries filters both tabl
 
 ## From an agent
 
-The MCP server exposes the same check as the read-only tool `reconcile(source, target, key_columns, sum_columns, tolerance, window_column, since, until)`, with the same result. Both tables must be listed by `list_tables`, and every key, sum and window column must exist in both; see [MCP server](mcp.md).
+The MCP server exposes the same check as the read-only tool `reconcile(source, target, key_columns, sum_columns, tolerance, window_column, since, until, rollup)`, with the same result. Both tables must be listed by `list_tables`, and every key, sum and window column must exist in both; see [MCP server](mcp.md).

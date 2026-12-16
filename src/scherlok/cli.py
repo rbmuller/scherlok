@@ -1192,9 +1192,12 @@ def verify(
 def _reconcile_comparison(result: ReconcileResult) -> Table:
     """Side-by-side counts and totals of the source and the target."""
     source, target = result.source, result.target
+    notes = [ROLLUP_NOTE] if result.rollup else []
+    if result.window:
+        notes.append(_window_label(result.window))
     tbl = Table(
         title=f"Reconcile {rich_escape(source.table)} -> {rich_escape(target.table)}",
-        caption=rich_escape(_window_label(result.window)) if result.window else None,
+        caption=rich_escape("; ".join(notes)) or None,
     )
     tbl.add_column("")
     tbl.add_column(rich_escape(source.table), justify="right")
@@ -1216,6 +1219,9 @@ def _reconcile_comparison(result: ReconcileResult) -> Table:
             rich_escape(format_total(target.sums[column])),
         )
     return tbl
+
+
+ROLLUP_NOTE = "rollup: one target row per key"
 
 
 def _window_label(window: Window) -> str:
@@ -1241,7 +1247,7 @@ def _print_reconcile(result: ReconcileResult) -> None:
             ])
     pair = f"{rich_escape(result.target.table)} against {rich_escape(result.source.table)}"
     if result.passed:
-        checked = ["row count"]
+        checked = ["one row per key" if result.rollup else "row count"]
         if result.key_columns:
             checked.append(f"key {', '.join(result.key_columns)}")
         if result.sum_columns:
@@ -1282,6 +1288,11 @@ def reconcile(
         0.0, "--tolerance",
         help="Largest absolute difference allowed between two totals (default 0: exact).",
     ),
+    rollup: bool = typer.Option(
+        False, "--rollup",
+        help="The target is an aggregate with one row per --key of the source: compare its "
+        "rows with the source's distinct keys, not with its rows.",
+    ),
     window_column: str | None = typer.Option(
         None, "--window-column",
         help="Only compare the rows whose value in this column, present in both tables, "
@@ -1308,7 +1319,8 @@ def reconcile(
     mismatch exits 1. Reads the warehouse only: nothing is saved, and only
     counts and totals are reported, never a key value. On BigQuery and
     Snowflake every check scans both tables in full, unless --window-column
-    limits it to a range of rows, such as the day a load just wrote.
+    limits it to a range of rows, such as the day a load just wrote. With
+    --rollup the target may be an aggregate: one row per key of the source.
 
     Example:
         scherlok reconcile --source raw.orders --target mart.orders --key order_id
@@ -1316,6 +1328,8 @@ def reconcile(
             --key order_id --sum amount --tolerance 0.001 --output json
         scherlok reconcile --source raw.orders --target mart.orders \\
             --key order_id --window-column order_date --since 2026-12-15
+        scherlok reconcile --source raw.line_items --target mart.orders \\
+            --key order_id --sum amount --rollup
     """
     output_lower = output.lower()
     if output_lower not in OUTPUT_FORMATS:
@@ -1336,7 +1350,9 @@ def reconcile(
 
     try:
         try:
-            keys, sums = validate_reconcile_args(source, target, key, sum_columns, tolerance)
+            keys, sums = validate_reconcile_args(
+                source, target, key, sum_columns, tolerance, rollup
+            )
             window = validate_window(window_column, since, until)
         except ValueError as exc:
             out_error(f"[red]{rich_escape(str(exc))}[/red]")
@@ -1346,6 +1362,7 @@ def reconcile(
             result = reconcile_tables(
                 connector, source, target,
                 key_columns=keys, sum_columns=sums, tolerance=tolerance, window=window,
+                rollup=rollup,
             )
         except (ValueError, ReconcileError, NotImplementedError) as exc:
             out_error(f"[red]{rich_escape(str(exc))}[/red]")
