@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from scherlok.connectors.duckdb_url import duckdb_file_url
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 
 ENV_VAR_PATTERN = re.compile(
@@ -220,6 +221,4 @@ def _duckdb_connection_string(output: dict, project_dir: Path) -> str:
     database = Path(path)
     if not database.is_absolute():
         database = (project_dir / database).resolve()
-    # Percent-encoded, since the connector reads the path back from a URL: a
-    # `#` or `?` in a folder name would end it early.
-    return f"duckdb:///{quote(database.as_posix(), safe='/')}"
+    return duckdb_file_url(database)

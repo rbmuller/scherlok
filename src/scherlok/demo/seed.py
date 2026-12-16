@@ -13,6 +13,8 @@ import random
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from scherlok.connectors.duckdb_url import duckdb_file_url
+
 SEED = 1907
 DATABASE_FILENAME = "demo.duckdb"
 
@@ -57,7 +59,7 @@ DROPPED_COLUMN = "category"          # products loses a column -> column_removed
 
 def database_url(path: Path) -> str:
     """Connection string for a DuckDB file, in the form the connector expects."""
-    return f"duckdb://{path.resolve()}"
+    return duckdb_file_url(path.resolve())
 
 
 def _csv_value(value):
