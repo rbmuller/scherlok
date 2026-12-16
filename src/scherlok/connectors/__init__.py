@@ -1,11 +1,13 @@
 """Connector registry for Scherlok."""
 
 from scherlok.connectors.base import BaseConnector
+from scherlok.connectors.databricks import DatabricksConnector
 from scherlok.connectors.postgres import PostgresConnector
 
 CONNECTOR_SCHEMES: dict[str, type[BaseConnector]] = {
     "postgresql": PostgresConnector,
     "postgres": PostgresConnector,
+    "databricks": DatabricksConnector,
 }
 
 # Optional connectors — register only if dependencies are installed

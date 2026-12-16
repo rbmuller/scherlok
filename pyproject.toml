@@ -31,6 +31,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+databricks = [
+    "databricks-sql-connector>=3.0.0",
+]
 bigquery = [
     "google-cloud-bigquery>=3.0.0",
 ]

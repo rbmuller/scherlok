@@ -951,6 +951,15 @@ def connection_scope(connection_string: str | None) -> str | None:
     if scheme == SCOPE_SCHEME_POSTGRES and segments[1:] == [POSTGRES_DEFAULT_SCHEMA]:
         # `/shop/public` is `/shop`: the same tables keep the same baselines (#68).
         path = f"/{segments[0]}"
+    if scheme == "databricks":
+        from urllib.parse import parse_qs, quote
+
+        query = parse_qs(parts.query)
+        catalog = query.get("catalog", [""])[0]
+        schema = query.get("schema", [""])[0]
+        if not catalog or not schema:
+            return None
+        path = f"/{quote(catalog, safe='')}/{quote(schema, safe='')}"
     return f"{scheme}://{host}{path}"
 
 
