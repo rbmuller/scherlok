@@ -6,6 +6,9 @@ This compares a pipeline's output (the target) with its input (the source),
 in the same database: row counts, a key repeated in the target, keys lost or
 added, and column totals.
 
+With a rollup, the target is an aggregate holding one row per key of the
+source, so its rows are compared with the source's distinct keys.
+
 A window (`Window`) limits both tables to the rows whose column falls in a
 range, so a partitioned or append-only table is not read in full. Its bounds
 arrive as text and are bound as query parameters, never written into SQL.
@@ -63,6 +66,7 @@ RECONCILE_TYPES = (ROW_COUNT_MISMATCH, DUPLICATE_KEYS, MISSING_KEYS, EXTRA_KEYS,
 # the target (`current`). Missing and extra keys compare the count found
 # (`current`) with the zero expected (`baseline`).
 EXPECTED_UNMATCHED_KEYS = 0
+EXPECTED_ROLLUP_DUPLICATES = 0
 
 # Result keys, shared by `scherlok reconcile --output json` and MCP `reconcile`.
 SOURCE_KEY = "source"
@@ -71,6 +75,7 @@ TABLE_KEY = "table"
 SUMS_KEY = "sums"
 KEY_COLUMNS_KEY = "key"
 SUM_COLUMNS_KEY = "sum"
+ROLLUP_KEY = "rollup"
 WINDOW_KEY = "window"
 WINDOW_SOURCE_COLUMN_KEY = "source_column"
 WINDOW_TARGET_COLUMN_KEY = "target_column"
@@ -156,6 +161,7 @@ class ReconcileResult:
     key_columns: list[str]
     sum_columns: list[str]
     tolerance: float
+    rollup: bool = False
     window: Window | None = None
     missing_keys: int | None = None
     extra_keys: int | None = None
@@ -174,6 +180,7 @@ class ReconcileResult:
             KEY_COLUMNS_KEY: list(self.key_columns),
             SUM_COLUMNS_KEY: list(self.sum_columns),
             "tolerance": self.tolerance,
+            ROLLUP_KEY: self.rollup,
             WINDOW_KEY: self.window.to_dict() if self.window else None,
             MISSING_KEYS: self.missing_keys,
             EXTRA_KEYS: self.extra_keys,
@@ -189,12 +196,14 @@ def validate_reconcile_args(
     key_columns: Sequence[str] | None,
     sum_columns: Sequence[str] | None,
     tolerance: float,
+    rollup: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Check the arguments before any query; return the key and sum columns, deduplicated.
 
     Raises ValueError for an empty or identical table pair, an empty or
-    excess column list entry, or a tolerance that is negative or not finite
-    (NaN would compare false and pass every total).
+    excess column list entry, a tolerance that is negative or not finite
+    (NaN would compare false and pass every total), or a rollup without the
+    key the target has one row for.
     """
     if not source or not target:
         raise ValueError("Both a source and a target table are required.")
@@ -204,6 +213,8 @@ def validate_reconcile_args(
         raise ValueError(f"Tolerance must be a finite number of 0 or more, got {tolerance}.")
     keys = _unique_columns(key_columns, "key")
     sums = _unique_columns(sum_columns, "sum")
+    if rollup and not keys:
+        raise ValueError("A rollup needs a key: name the columns the target has one row for.")
     return keys, sums
 
 
@@ -269,6 +280,7 @@ def reconcile_tables(
     sum_columns: Sequence[str] | None = None,
     tolerance: float = 0.0,
     window: Window | None = None,
+    rollup: bool = False,
 ) -> ReconcileResult:
     """Compare ``target`` with the ``source`` it was built from, in one database.
 
@@ -280,10 +292,17 @@ def reconcile_tables(
     non-NULL value counts as 0). With a ``window``, every one of those reads
     only its rows, on both sides. Saves nothing.
 
+    ``rollup`` says the target is an aggregate with one row per key of the
+    source. Its rows with a key are then compared with the source's distinct
+    keys, not with its rows, and a key the source repeats is expected. The
+    other checks are the same: a key repeated in the target still fails.
+
     Raises ValueError for invalid arguments, table names or window bounds,
     and ReconcileError when a query fails.
     """
-    keys, sums = validate_reconcile_args(source, target, key_columns, sum_columns, tolerance)
+    keys, sums = validate_reconcile_args(
+        source, target, key_columns, sum_columns, tolerance, rollup
+    )
     source_rows = _row_window(connector, source, window)
     target_rows = _row_window(connector, target, window)
     source_totals = _table_totals(connector, source, keys, sums, source_rows)
@@ -294,6 +313,7 @@ def reconcile_tables(
         key_columns=keys,
         sum_columns=sums,
         tolerance=tolerance,
+        rollup=rollup,
         window=window,
     )
     if keys:
@@ -442,7 +462,17 @@ def _findings(result: ReconcileResult) -> list[dict]:
     source, target = result.source, result.target
     findings: list[dict] = []
 
-    if source.row_count != target.row_count:
+    if result.rollup:
+        # One target row per source key; rows with a NULL key have none to match.
+        expected, keyed_rows = source.distinct_keys, target.row_count - target.null_keys
+        if expected != keyed_rows:
+            findings.append(_finding(
+                result, ROW_COUNT_MISMATCH,
+                f"Rows differ from the distinct {_key_label(result.key_columns)} values of "
+                f"{source.table}: {expected:,} -> {keyed_rows:,} ({keyed_rows - expected:+,})",
+                metric=METRIC_ROW_COUNT, baseline=expected, current=keyed_rows,
+            ))
+    elif source.row_count != target.row_count:
         findings.append(_finding(
             result, ROW_COUNT_MISMATCH,
             f"Row count differs from {source.table}: {source.row_count:,} -> "
@@ -453,13 +483,19 @@ def _findings(result: ReconcileResult) -> list[dict]:
     if result.key_columns:
         key_label = _key_label(result.key_columns)
         if target.duplicate_keys:
+            # The source of a rollup repeats its keys by design, so none are expected.
+            expected_duplicates = EXPECTED_ROLLUP_DUPLICATES if result.rollup else (
+                source.duplicate_keys
+            )
+            compared_with = "a rollup has one row per key" if result.rollup else (
+                f"{source.table} has {source.duplicate_keys:,}"
+            )
             findings.append(_finding(
                 result, DUPLICATE_KEYS,
                 f"{target.duplicate_keys:,} {key_label} values appear more than once "
-                f"({target.duplicate_rows:,} extra rows); {source.table} has "
-                f"{source.duplicate_keys:,}",
+                f"({target.duplicate_rows:,} extra rows); {compared_with}",
                 column=key_label, metric=METRIC_DUPLICATE_KEYS,
-                baseline=source.duplicate_keys, current=target.duplicate_keys,
+                baseline=expected_duplicates, current=target.duplicate_keys,
             ))
         if result.missing_keys:
             findings.append(_finding(

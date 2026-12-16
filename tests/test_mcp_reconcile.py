@@ -168,3 +168,28 @@ def test_a_window_bound_that_is_not_a_date_is_refused(server, dated):
         server.reconcile(
             "orders", "orders_copy", window_column="day", since="2026-12-11' OR '1'='1"
         )
+
+
+# ----- rollup (#165) -------------------------------------------------------------------
+
+def test_rollup_reconciles_an_aggregate(server, duck_connector):
+    duck_connector._conn.execute(
+        "CREATE TABLE order_lines AS SELECT order_id, amount / 2 AS amount FROM orders "
+        "UNION ALL SELECT order_id, amount / 2 FROM orders"
+    )
+
+    same_grain = server.reconcile("order_lines", "orders", key_columns=["order_id"])
+    rollup = server.reconcile(
+        "order_lines", "orders", key_columns=["order_id"], sum_columns=["amount"], rollup=True
+    )
+
+    assert same_grain["passed"] is False
+    assert [a["type"] for a in same_grain["anomalies"]] == [ROW_COUNT_MISMATCH]
+    assert rollup["passed"] is True and rollup["rollup"] is True
+
+
+def test_rollup_needs_a_key_before_connecting(server, monkeypatch):
+    monkeypatch.setattr(server, "_connect", lambda: pytest.fail("must not connect"))
+
+    with pytest.raises(ValueError, match="A rollup needs a key"):
+        server.reconcile("orders", "orders_copy", sum_columns=["amount"], rollup=True)
