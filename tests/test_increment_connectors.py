@@ -78,7 +78,8 @@ def test_inherited_increment_query_binds_watermark_and_only_averages_numeric(
     assert f"MAX({expected_freshness}) AS increment_watermark" in captured["sql"]
     assert f"AVG({expected_amount})" in captured["sql"]
     assert f"AVG({expected_note})" not in captured["sql"]
-    assert captured["parameters"] == (watermark.replace(tzinfo=None),)
+    assert captured["parameters"][0] == watermark.replace(tzinfo=None)
+    assert len(captured["parameters"]) == 2
 
 
 def test_mysql_increment_query_uses_bound_watermark_and_backticks():
@@ -158,9 +159,9 @@ def test_bigquery_increment_query_binds_matching_freshness_type(
     assert "FROM `project`.`dataset`.`orders`" in captured["sql"]
     assert "WHERE `updated_at` > @increment_after" in captured["sql"]
     assert "MAX(`updated_at`) AS increment_watermark" in captured["sql"]
-    assert captured["query_parameters"] == [
-        ("increment_after", expected_type, expected_value)
-    ]
+    assert captured["query_parameters"][0] == ("increment_after", expected_type, expected_value)
+    assert captured["query_parameters"][1][:2] == ("increment_until", expected_type)
+    assert "AND `updated_at` <= @increment_until" in captured["sql"]
 
 
 @pytest.mark.parametrize(
@@ -258,7 +259,9 @@ def test_duckdb_increment_comparison_preserves_utc_for_freshness_types(
         datetime(2026, 12, 11) if data_type in {"TIMESTAMPTZ", "DATE"} else later
     )
     assert stats.watermark == expected_watermark
-    assert calls == [(expected_parameter,)]
+    assert len(calls) == 1
+    assert calls[0][0] == expected_parameter
+    assert len(calls[0]) == 2
 
 
 @pytest.mark.parametrize(
@@ -323,7 +326,8 @@ def test_increment_query_escapes_percent_in_quoted_identifiers():
     assert '"public"."events%%"' in captured["sql"]
     assert '"loaded_%%" > %s' in captured["sql"]
     assert 'COUNT("growth_%%")' in captured["sql"]
-    assert captured["parameters"] == (watermark.replace(tzinfo=None),)
+    assert captured["parameters"][0] == watermark.replace(tzinfo=None)
+    assert len(captured["parameters"]) == 2
 
 
 def test_snowflake_increment_query_keeps_timestamp_nine_precision():
@@ -352,7 +356,9 @@ def test_snowflake_increment_query_keeps_timestamp_nine_precision():
         in captured["sql"]
     )
     assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_NTZ(9))' in captured["sql"]
-    assert captured["parameters"] == (watermark,)
+    assert captured["parameters"][0] == watermark
+    assert len(captured["parameters"]) == 2
+    assert '"LOADED_AT" <= CAST(%s AS TIMESTAMP_NTZ(9))' in captured["sql"]
     assert stats.watermark == "2026-12-10 12:00:00.123456790"
 
 
@@ -383,14 +389,16 @@ def test_snowflake_increment_query_formats_timezone_watermark_explicitly():
     assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_TZ(9))' in captured["sql"]
 
 
-def test_bigquery_increment_query_rejects_multiple_parameters():
+def test_bigquery_increment_query_rejects_excess_parameters():
     from scherlok.connectors.bigquery import BigQueryConnector
 
     connector = BigQueryConnector("bigquery://project/dataset")
     connector._query = lambda *_args, **_kwargs: pytest.fail("query should not execute")
 
-    with pytest.raises(ValueError, match="exactly one watermark parameter"):
-        connector._fetch_one("SELECT @increment_after", (date(2026, 12, 10), date(2026, 12, 11)))
+    with pytest.raises(ValueError, match="one or two watermark parameters"):
+        connector._fetch_one(
+            "SELECT @increment_after", (date(2026, 12, 10), date(2026, 12, 11), date(2026, 12, 12))
+        )
 
 
 def test_duckdb_increment_watermark_preserves_nanoseconds():

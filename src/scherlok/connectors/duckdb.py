@@ -266,18 +266,22 @@ class DuckDBConnector(BaseConnector):
 
         return result
 
-    def _parameter_placeholder(self) -> str:
+    def _parameter_placeholder(self, *, upper: bool = False) -> str:
         return self.INCREMENT_PARAMETER_PLACEHOLDER
 
-    def _watermark_placeholder(self, data_type: object) -> str:
+    def _watermark_placeholder(self, data_type: object, *, upper: bool = False) -> str:
         if str(data_type or "").strip().upper() == "TIMESTAMP_NS":
             return "CAST(? AS TIMESTAMP_NS)"
-        return super()._watermark_placeholder(data_type)
+        return super()._watermark_placeholder(data_type, upper=upper)
 
     def get_latest_timestamp(self, table: str, column: str, data_type: object = None) -> Any:
         """``MAX(column)`` as a UTC timestamp without time zone; a DATE becomes its midnight."""
         self._conn.execute(SET_UTC_SESSION_SQL)
         return super().get_latest_timestamp(table, column, data_type)
+
+    def get_latest_increment_timestamp(self, table: str, column: str, data_type: object) -> Any:
+        self._conn.execute(SET_UTC_SESSION_SQL)
+        return super().get_latest_increment_timestamp(table, column, data_type)
 
     def _latest_value(self, quoted_column: str) -> str:
         return f"CAST(MAX({quoted_column}) AS TIMESTAMP)"

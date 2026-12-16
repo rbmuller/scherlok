@@ -4,7 +4,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 # Keys of `get_key_stats`. Counts only: a key value is never read back.
@@ -43,6 +43,8 @@ TABLE_STATS_CHUNK_SIZE = 50
 INCREMENT_ROW_COUNT = "increment_row_count"
 INCREMENT_WATERMARK = "increment_watermark"
 INCREMENT_WATERMARK_PARAMETER_NAME = "increment_after"
+INCREMENT_UNTIL_PARAMETER_NAME = "increment_until"
+INCREMENT_FUTURE_TOLERANCE = timedelta(minutes=5)
 INCREMENT_NULL_COUNT_ALIAS = "increment_null_count_{}"
 INCREMENT_MEAN_ALIAS = "increment_mean_{}"
 NUMERIC_TYPE_NAMES = frozenset({
@@ -215,14 +217,21 @@ class BaseConnector(ABC):
             aliases.append((name, null_alias, mean_alias))
 
         placeholder = self._watermark_placeholder(increment_type)
+        upper_placeholder = self._watermark_placeholder(increment_type, upper=True)
         quoted_table = self._escape_identifier_percent(self._quote_listed_table(table))
         sql = (
             f"SELECT {', '.join(aggregates)} FROM {quoted_table} "
-            f"WHERE {quoted_freshness_column} > {placeholder}"
+            f"WHERE {quoted_freshness_column} > {placeholder} "
+            f"AND {quoted_freshness_column} <= {upper_placeholder}"
         )
         row = self._fetch_one(
             sql,
-            (self._increment_watermark_parameter(after, freshness_type),),
+            (
+                self._increment_watermark_parameter(after, freshness_type),
+                self._increment_watermark_parameter(
+                    datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE, freshness_type
+                ),
+            ),
         )
         row_count = int(row.get(INCREMENT_ROW_COUNT) or 0)
         stats: dict[str, dict[str, int | float | None]] = {}
@@ -260,9 +269,9 @@ class BaseConnector(ABC):
             return f"CAST({expression} AS VARCHAR)"
         return self._latest_value(quoted_column)
 
-    def _watermark_placeholder(self, data_type: object) -> str:
+    def _watermark_placeholder(self, data_type: object, *, upper: bool = False) -> str:
         """Return a comparison placeholder compatible with the native column type."""
-        placeholder = self._parameter_placeholder()
+        placeholder = self._parameter_placeholder(upper=upper)
         normalized = str(data_type or "").strip().upper()
         if normalized == "TIMESTAMP_NS":
             return f"CAST({placeholder} AS TIMESTAMP_NS)"
@@ -274,7 +283,7 @@ class BaseConnector(ABC):
             return f"CAST({placeholder} AS {precision.group(1)}({precision.group(2)}))"
         return placeholder
 
-    def _parameter_placeholder(self) -> str:
+    def _parameter_placeholder(self, *, upper: bool = False) -> str:
         """Placeholder for one bound freshness value in this connector's SQL."""
         return "%s"
 
@@ -311,6 +320,22 @@ class BaseConnector(ABC):
             f"SELECT {self._latest_watermark_value(self._quote_column(column), data_type)} "
             f"AS {_LATEST_ALIAS} "
             f"FROM {self._quote_listed_table(table)}"
+        )
+        return row[_LATEST_ALIAS]
+
+    def get_latest_increment_timestamp(
+        self, table: str, column: str, data_type: object
+    ) -> Any:
+        """Find the latest eligible cursor without allowing future rows to poison the seed."""
+        quoted = self._escape_identifier_percent(self._quote_column(column))
+        table_name = self._escape_identifier_percent(self._quote_listed_table(table))
+        bound = self._increment_watermark_parameter(
+            datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE, data_type
+        )
+        row = self._fetch_one(
+            f"SELECT {self._latest_watermark_value(quoted, data_type)} AS {_LATEST_ALIAS} "
+            f"FROM {table_name} WHERE {quoted} <= {self._watermark_placeholder(data_type)}",
+            (bound,),
         )
         return row[_LATEST_ALIAS]
 

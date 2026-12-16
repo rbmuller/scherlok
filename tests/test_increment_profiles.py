@@ -42,6 +42,41 @@ requires_duckdb = pytest.mark.skipif(
 )
 
 
+@requires_duckdb
+@pytest.mark.parametrize("column_type", ["TIMESTAMP", "DATE"])
+@pytest.mark.parametrize("future_before_seed", [True, False])
+def test_future_rows_do_not_block_increment_profiles(tmp_path, column_type, future_before_seed):
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    assert connector.connect()
+    connector._conn.execute(f"CREATE TABLE events (loaded_at {column_type}, reading DOUBLE)")
+    today = datetime.now(timezone.utc).date()
+    initial = today - timedelta(days=3)
+    first = today - timedelta(days=2)
+    second = today - timedelta(days=1)
+    future = today + timedelta(days=365)
+    connector._conn.execute("INSERT INTO events VALUES (?, 1)", [initial])
+    if future_before_seed:
+        connector._conn.execute("INSERT INTO events VALUES (?, 99)", [future])
+    store = ProfileStore(tmp_path / "profiles.db")
+    profile_and_detect(connector, store, "events")
+    cursor_type = f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    assert store.get_latest_profile("events", cursor_type) is not None
+    if not future_before_seed:
+        connector._conn.execute("INSERT INTO events VALUES (?, 99)", [future])
+    for loaded_at, reading in [(first, 2), (second, 3)]:
+        connector._conn.execute("INSERT INTO events VALUES (?, ?)", [loaded_at, reading])
+        profile_and_detect(connector, store, "events")
+        increment = store.get_latest_profile("events", "increment")
+        assert increment["row_count"] == 1
+        assert increment["columns"]["reading"]["mean"] == reading
+        cursor = store.get_latest_profile("events", cursor_type)[LAST_MODIFIED]
+        assert str(cursor)[:10] == loaded_at.isoformat()
+    assert store.get_latest_profile("events", "volume")["row_count"] == 4
+    connector.close()
+
+
 def test_increment_column_prefers_insert_time_over_update_time():
     assert increment_column(
         [

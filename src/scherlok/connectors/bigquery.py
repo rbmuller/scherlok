@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from scherlok.connectors.base import (
+    INCREMENT_UNTIL_PARAMETER_NAME,
     INCREMENT_WATERMARK_PARAMETER_NAME,
     STAT_DISTINCT_COUNT,
     STAT_DISTINCT_COUNT_ALIAS,
@@ -256,14 +257,12 @@ class BigQueryConnector(BaseConnector):
         self, sql: str, parameters: Sequence[Any] | None = None
     ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
-        if parameters is not None and len(parameters) != 1:
-            raise ValueError("BigQuery increment queries require exactly one watermark parameter.")
+        if parameters is not None and len(parameters) not in (1, 2):
+            raise ValueError("BigQuery increment queries require one or two watermark parameters.")
+        names = (INCREMENT_WATERMARK_PARAMETER_NAME, INCREMENT_UNTIL_PARAMETER_NAME)
         query_parameters = None if parameters is None else [
-            (
-                INCREMENT_WATERMARK_PARAMETER_NAME,
-                _bigquery_parameter_type(parameters[0]),
-                parameters[0],
-            )
+            (name, _bigquery_parameter_type(value), value)
+            for name, value in zip(names, parameters)
         ]
         if query_parameters is None:
             return self._query(sql)[0]
@@ -537,8 +536,9 @@ class BigQueryConnector(BaseConnector):
 
         return result
 
-    def _parameter_placeholder(self) -> str:
-        return f"@{INCREMENT_WATERMARK_PARAMETER_NAME}"
+    def _parameter_placeholder(self, *, upper: bool = False) -> str:
+        name = INCREMENT_UNTIL_PARAMETER_NAME if upper else INCREMENT_WATERMARK_PARAMETER_NAME
+        return f"@{name}"
 
     def _increment_watermark_parameter(
         self, watermark: date | datetime | str, data_type: object
