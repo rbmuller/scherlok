@@ -31,6 +31,10 @@ uvx --from "scherlok[duckdb]" scherlok demo
 
 `scherlok demo` seeds a sample DuckDB warehouse in a temporary directory, learns a baseline, applies a "bad deploy" (60% of orders gone, e-mails nulled, free-text plans, a dropped column) and runs the real detectors. It never touches `~/.scherlok`. Add `--keep` to explore the files afterwards, or `--output json` to script it.
 
+To demonstrate a single failure, run `scherlok demo --scenario schema` to drop a column.
+Choose from `volume`, `nulls`, `cardinality`, and `schema`. Combine them with
+`--scenario volume,nulls` or repeat the flag. The default, `all`, runs every failure.
+
 ## Three commands on your own data
 
 ```bash

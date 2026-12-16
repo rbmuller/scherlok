@@ -177,21 +177,49 @@ def seed_database(path: Path) -> dict[str, int]:
     return {TABLE_USERS: len(users), TABLE_ORDERS: len(orders), TABLE_PRODUCTS: len(products)}
 
 
-def apply_bad_deploy(path: Path) -> None:
-    """Mutate the seeded database the way a broken 2 AM release would."""
+def _drop_orders(conn) -> None:
+    remainders = ", ".join(str(r) for r in ORDERS_DROP_REMAINDERS)
+    conn.execute(
+        f"DELETE FROM {TABLE_ORDERS} WHERE rowid % {ORDERS_DROP_MODULUS} IN ({remainders})"
+    )
+
+
+def _null_emails(conn) -> None:
+    conn.execute(f"UPDATE {TABLE_USERS} SET email = NULL WHERE id % {EMAIL_NULL_MODULUS} = 0")
+
+
+def _rewrite_plans(conn) -> None:
+    conn.execute(
+        f"UPDATE {TABLE_USERS} SET plan = 'plan-' || CAST(id AS VARCHAR) "
+        f"WHERE id % {PLAN_FREE_TEXT_MODULUS} < {PLAN_FREE_TEXT_BELOW}"
+    )
+
+
+def _drop_column(conn) -> None:
+    conn.execute(f"ALTER TABLE {TABLE_PRODUCTS} DROP COLUMN {DROPPED_COLUMN}")
+
+
+SCENARIO_VOLUME = "volume"
+SCENARIO_NULLS = "nulls"
+SCENARIO_CARDINALITY = "cardinality"
+SCENARIO_SCHEMA = "schema"
+_MUTATIONS = {
+    SCENARIO_VOLUME: _drop_orders,
+    SCENARIO_NULLS: _null_emails,
+    SCENARIO_CARDINALITY: _rewrite_plans,
+    SCENARIO_SCHEMA: _drop_column,
+}
+ALL_SCENARIOS = frozenset(_MUTATIONS)
+SCENARIO_ALL = "all"
+SCENARIO_CHOICES = ", ".join((*_MUTATIONS, SCENARIO_ALL))
+
+
+def apply_bad_deploy(path: Path, scenarios: frozenset[str] = ALL_SCENARIOS) -> None:
+    """Apply each selected mutation once, in the original deploy order."""
     conn = _connect(path)
     try:
-        remainders = ", ".join(str(r) for r in ORDERS_DROP_REMAINDERS)
-        conn.execute(
-            f"DELETE FROM {TABLE_ORDERS} WHERE rowid % {ORDERS_DROP_MODULUS} IN ({remainders})"
-        )
-        conn.execute(
-            f"UPDATE {TABLE_USERS} SET email = NULL WHERE id % {EMAIL_NULL_MODULUS} = 0"
-        )
-        conn.execute(
-            f"UPDATE {TABLE_USERS} SET plan = 'plan-' || CAST(id AS VARCHAR) "
-            f"WHERE id % {PLAN_FREE_TEXT_MODULUS} < {PLAN_FREE_TEXT_BELOW}"
-        )
-        conn.execute(f"ALTER TABLE {TABLE_PRODUCTS} DROP COLUMN {DROPPED_COLUMN}")
+        for name, mutate in _MUTATIONS.items():
+            if name in scenarios:
+                mutate(conn)
     finally:
         conn.close()

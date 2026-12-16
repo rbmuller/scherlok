@@ -61,6 +61,7 @@ from scherlok.dbt.relations import (
     resolve_relation,
 )
 from scherlok.demo import DUCKDB_MISSING_HINT, duckdb_available, run_demo
+from scherlok.demo.seed import ALL_SCENARIOS, SCENARIO_ALL, SCENARIO_CHOICES
 from scherlok.detector.anomaly import detect_volume_anomalies
 from scherlok.detector.fields import anomaly_details
 from scherlok.detector.freshness import detect_freshness_anomalies
@@ -2582,6 +2583,22 @@ def history(
     console.print(tbl)
 
 
+def _demo_scenarios(values: list[str]) -> frozenset[str]:
+    """Validate every name, even when one of the flags selects all scenarios."""
+    selected = set()
+    for value in values:
+        for part in value.split(","):
+            name = part.strip().lower()
+            if name != SCENARIO_ALL and name not in ALL_SCENARIOS:
+                out_error(
+                    f"[red]Invalid --scenario {rich_escape(repr(name))}. "
+                    f"Use {SCENARIO_CHOICES}.[/red]"
+                )
+                raise typer.Exit(code=1)
+            selected.add(name)
+    return ALL_SCENARIOS if not selected or SCENARIO_ALL in selected else frozenset(selected)
+
+
 @app.command()
 def demo(
     directory: Path = typer.Option(
@@ -2593,27 +2610,33 @@ def demo(
     output: str = typer.Option(
         "text", "--output", help="Output format: text (default) or json.",
     ),
+    scenario: list[str] = typer.Option(
+        None, "--scenario",
+        help=f"Choose {SCENARIO_CHOICES} (default: all). Repeat or use commas.",
+    ),
 ) -> None:
     """Seed a sample warehouse, learn it, break it, catch it. No database needed.
 
     Runs the whole loop against a throwaway DuckDB file in one directory;
-    nothing under ~/.scherlok is touched. Always exits 0 — it is a
-    demonstration, not a gate.
+    nothing under ~/.scherlok is touched. Demo findings exit 0.
+    An invalid scenario exits 1.
 
     Example:
         uvx --from "scherlok[duckdb]" scherlok demo
         scherlok demo --keep
+        scherlok demo --scenario schema
     """
     if output.lower() not in OUTPUT_FORMATS:
         out_error(f"[red]Invalid --output value '{output}'. Use 'text' or 'json'.[/red]")
         raise typer.Exit(code=1)
     output = output.lower()
+    scenarios = _demo_scenarios(scenario or [])
     if not duckdb_available():
         out_error(f"[red]{rich_escape(DUCKDB_MISSING_HINT)}[/red]")
         raise typer.Exit(code=1)
 
     console = get_console() if output == OUTPUT_TEXT else None
-    result = run_demo(directory=directory, keep=keep, console=console)
+    result = run_demo(directory=directory, keep=keep, console=console, scenarios=scenarios)
     if output == OUTPUT_JSON:
         typer.echo(json.dumps(result.to_dict(), indent=2))
 
