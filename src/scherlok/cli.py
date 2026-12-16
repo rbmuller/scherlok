@@ -82,9 +82,11 @@ from scherlok.profiler.volume import profile_volume
 from scherlok.reconcile import (
     ReconcileError,
     ReconcileResult,
+    Window,
     format_total,
     reconcile_tables,
     validate_reconcile_args,
+    validate_window,
 )
 from scherlok.runs import (
     COMMAND_CHECK,
@@ -1190,7 +1192,10 @@ def verify(
 def _reconcile_comparison(result: ReconcileResult) -> Table:
     """Side-by-side counts and totals of the source and the target."""
     source, target = result.source, result.target
-    tbl = Table(title=f"Reconcile {rich_escape(source.table)} -> {rich_escape(target.table)}")
+    tbl = Table(
+        title=f"Reconcile {rich_escape(source.table)} -> {rich_escape(target.table)}",
+        caption=rich_escape(_window_label(result.window)) if result.window else None,
+    )
     tbl.add_column("")
     tbl.add_column(rich_escape(source.table), justify="right")
     tbl.add_column(rich_escape(target.table), justify="right")
@@ -1211,6 +1216,12 @@ def _reconcile_comparison(result: ReconcileResult) -> Table:
             rich_escape(format_total(target.sums[column])),
         )
     return tbl
+
+
+def _window_label(window: Window) -> str:
+    """The rows a windowed reconcile read, for people: ``day >= 2026-12-15 and < 2026-12-16``."""
+    label = f"{window.column} >= {window.since}"
+    return label if window.until is None else f"{label} and < {window.until}"
 
 
 def _print_reconcile(result: ReconcileResult) -> None:
@@ -1235,6 +1246,8 @@ def _print_reconcile(result: ReconcileResult) -> None:
             checked.append(f"key {', '.join(result.key_columns)}")
         if result.sum_columns:
             checked.append(f"totals of {', '.join(result.sum_columns)}")
+        if result.window:
+            checked.append(f"rows where {_window_label(result.window)}")
         out_info(
             f"[green]Reconcile passed:[/green] {pair} "
             f"({rich_escape('; '.join(checked))}). Nothing was saved."
@@ -1269,6 +1282,19 @@ def reconcile(
         0.0, "--tolerance",
         help="Largest absolute difference allowed between two totals (default 0: exact).",
     ),
+    window_column: str | None = typer.Option(
+        None, "--window-column",
+        help="Only compare the rows whose value in this column, present in both tables, "
+        "is in the --since / --until range: a date, timestamp, number or text column.",
+    ),
+    since: str | None = typer.Option(
+        None, "--since",
+        help="Start of the window, included, e.g. 2026-12-15. Needs --window-column.",
+    ),
+    until: str | None = typer.Option(
+        None, "--until",
+        help="End of the window, excluded. Without it the window is open-ended.",
+    ),
     output: str = typer.Option(
         OUTPUT_TEXT, "--output",
         help="Output format: 'text' (default) or 'json' (one object on stdout)",
@@ -1281,12 +1307,15 @@ def reconcile(
     with --sum, column totals, which may differ by at most --tolerance. Any
     mismatch exits 1. Reads the warehouse only: nothing is saved, and only
     counts and totals are reported, never a key value. On BigQuery and
-    Snowflake every check scans both tables in full.
+    Snowflake every check scans both tables in full, unless --window-column
+    limits it to a range of rows, such as the day a load just wrote.
 
     Example:
         scherlok reconcile --source raw.orders --target mart.orders --key order_id
         scherlok reconcile --source raw.orders --target mart.orders \\
             --key order_id --sum amount --tolerance 0.001 --output json
+        scherlok reconcile --source raw.orders --target mart.orders \\
+            --key order_id --window-column order_date --since 2026-12-15
     """
     output_lower = output.lower()
     if output_lower not in OUTPUT_FORMATS:
@@ -1308,6 +1337,7 @@ def reconcile(
     try:
         try:
             keys, sums = validate_reconcile_args(source, target, key, sum_columns, tolerance)
+            window = validate_window(window_column, since, until)
         except ValueError as exc:
             out_error(f"[red]{rich_escape(str(exc))}[/red]")
             raise typer.Exit(code=1) from exc
@@ -1315,7 +1345,7 @@ def reconcile(
         try:
             result = reconcile_tables(
                 connector, source, target,
-                key_columns=keys, sum_columns=sums, tolerance=tolerance,
+                key_columns=keys, sum_columns=sums, tolerance=tolerance, window=window,
             )
         except (ValueError, ReconcileError, NotImplementedError) as exc:
             out_error(f"[red]{rich_escape(str(exc))}[/red]")

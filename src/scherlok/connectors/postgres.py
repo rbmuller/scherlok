@@ -8,10 +8,24 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 import psycopg2
 import psycopg2.extras
 
-from scherlok.connectors.base import BaseConnector, RelationNamespace, quote_ansi_identifier
+from scherlok.connectors.base import (
+    COLUMN_TYPE,
+    BaseConnector,
+    RelationNamespace,
+    quote_ansi_identifier,
+)
 
 DEFAULT_SCHEMA = "public"
 SCHEMA_EXISTS_SQL = "SELECT 1 FROM pg_namespace WHERE nspname = %s"
+# pg_catalog, because information_schema leaves materialized views out.
+COLUMN_TYPE_SQL = (
+    f"SELECT MAX(pg_catalog.format_type(a.atttypid, a.atttypmod)) AS {COLUMN_TYPE} "
+    "FROM pg_catalog.pg_attribute AS a "
+    "JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid "
+    "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relname = %s AND a.attname = %s "
+    "AND a.attnum > 0 AND NOT a.attisdropped"
+)
 
 
 class PostgresConnector(BaseConnector):
@@ -101,6 +115,14 @@ class PostgresConnector(BaseConnector):
         """A listed table in the connection's schema, so the session's
         ``search_path`` never decides which table a query reads."""
         return self._quote_name_parts((self.schema, table))
+
+    def get_column_type(self, table: str, column: str) -> str | None:
+        """The type of ``column`` as PostgreSQL prints it; None when there is no such column.
+
+        Works for a table, a view or a materialized view.
+        """
+        schema, name = self._table_name_parts(table)[-2:]
+        return self._fetch_one(COLUMN_TYPE_SQL, (schema, name, column))[COLUMN_TYPE]
 
     def _table_name_parts(self, table: str) -> list[str]:
         """``table`` in the connection's schema, or as qualified as it is given."""

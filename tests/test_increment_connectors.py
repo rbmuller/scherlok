@@ -1,6 +1,7 @@
 """Mocked SQL coverage for connector-specific increment query execution."""
 
 from datetime import date, datetime, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -156,11 +157,9 @@ def test_bigquery_increment_query_binds_matching_freshness_type(
     assert isinstance(stats, IncrementStats)
     assert stats.watermark == expected_value
     assert "FROM `project`.`dataset`.`orders`" in captured["sql"]
-    assert "WHERE `updated_at` > @increment_after" in captured["sql"]
+    assert "WHERE `updated_at` > @p0" in captured["sql"]
     assert "MAX(`updated_at`) AS increment_watermark" in captured["sql"]
-    assert captured["query_parameters"] == [
-        ("increment_after", expected_type, expected_value)
-    ]
+    assert captured["query_parameters"] == [("p0", expected_type, expected_value)]
 
 
 @pytest.mark.parametrize(
@@ -191,14 +190,14 @@ def test_bigquery_query_uses_query_job_config_for_watermark_parameter(
 
     connector._client = Client()
     assert connector._query(
-        "SELECT @increment_after",
-        [("increment_after", parameter_type, parameter_value)],
+        "SELECT @p0",
+        [("p0", parameter_type, parameter_value)],
     ) == [{"increment_row_count": 3}]
 
     query_parameters = captured["job_config"].query_parameters
     assert isinstance(captured["job_config"], bigquery.QueryJobConfig)
     assert len(query_parameters) == 1
-    assert query_parameters[0].name == "increment_after"
+    assert query_parameters[0].name == "p0"
     assert query_parameters[0].type_ == parameter_type
     assert query_parameters[0].value == parameter_value
 
@@ -383,14 +382,41 @@ def test_snowflake_increment_query_formats_timezone_watermark_explicitly():
     assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_TZ(9))' in captured["sql"]
 
 
-def test_bigquery_increment_query_rejects_multiple_parameters():
+def test_bigquery_binds_each_parameter_by_position_with_its_type():
+    from scherlok.connectors.bigquery import BigQueryConnector
+
+    connector = BigQueryConnector("bigquery://project/dataset")
+    captured = {}
+
+    def query(sql, query_parameters=None):
+        captured.update(sql=sql, query_parameters=query_parameters)
+        return [{"table_rows": 1}]
+
+    connector._query = query
+    aware = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    values = (date(2026, 12, 10), aware, aware.replace(tzinfo=None), 7, Decimal("1.5"), "a")
+    connector._fetch_one("SELECT 1 AS table_rows", values)
+
+    assert [connector._parameter_placeholder(index) for index in range(2)] == ["@p0", "@p1"]
+    assert captured["query_parameters"] == [
+        ("p0", "DATE", values[0]),
+        ("p1", "TIMESTAMP", values[1]),
+        ("p2", "DATETIME", values[2]),
+        ("p3", "INT64", 7),
+        ("p4", "NUMERIC", Decimal("1.5")),
+        ("p5", "STRING", "a"),
+    ]
+
+
+@pytest.mark.parametrize("value", [True, 1.5, None, b"x"])
+def test_bigquery_refuses_a_parameter_it_has_no_type_for(value):
     from scherlok.connectors.bigquery import BigQueryConnector
 
     connector = BigQueryConnector("bigquery://project/dataset")
     connector._query = lambda *_args, **_kwargs: pytest.fail("query should not execute")
 
-    with pytest.raises(ValueError, match="exactly one watermark parameter"):
-        connector._fetch_one("SELECT @increment_after", (date(2026, 12, 10), date(2026, 12, 11)))
+    with pytest.raises(TypeError, match="Unsupported query parameter type"):
+        connector._fetch_one("SELECT @p0", (value,))
 
 
 def test_duckdb_increment_watermark_preserves_nanoseconds():
