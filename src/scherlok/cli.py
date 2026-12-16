@@ -1226,7 +1226,7 @@ ROLLUP_NOTE = "rollup: one target row per key"
 
 def _window_label(window: Window) -> str:
     """The rows a windowed reconcile read, for people: ``day >= 2026-12-15 and < 2026-12-16``."""
-    label = f"{window.column} >= {window.since}"
+    label = f"{window.columns.label} >= {window.since}"
     return label if window.until is None else f"{label} and < {window.until}"
 
 
@@ -1279,10 +1279,12 @@ def reconcile(
     key: list[str] = typer.Option(
         None, "--key",
         help="Key column, unique in the target. Repeat for a composite key. "
-        "Checks repeated, missing and extra keys.",
+        "Checks repeated, missing and extra keys. SOURCE=TARGET when the name differs.",
     ),
     sum_columns: list[str] = typer.Option(
-        None, "--sum", help="Column whose total must match. Repeat for several.",
+        None, "--sum",
+        help="Column whose total must match. Repeat for several. SOURCE=TARGET when "
+        "the name differs, e.g. amount=gross_amount.",
     ),
     tolerance: float = typer.Option(
         0.0, "--tolerance",
@@ -1296,7 +1298,8 @@ def reconcile(
     window_column: str | None = typer.Option(
         None, "--window-column",
         help="Only compare the rows whose value in this column, present in both tables, "
-        "is in the --since / --until range: a date, timestamp, number or text column.",
+        "is in the --since / --until range: a date, timestamp, number or text column. "
+        "SOURCE=TARGET when the name differs.",
     ),
     since: str | None = typer.Option(
         None, "--since",
@@ -1321,6 +1324,7 @@ def reconcile(
     Snowflake every check scans both tables in full, unless --window-column
     limits it to a range of rows, such as the day a load just wrote. With
     --rollup the target may be an aggregate: one row per key of the source.
+    A column the two tables name differently is given as SOURCE=TARGET.
 
     Example:
         scherlok reconcile --source raw.orders --target mart.orders --key order_id
@@ -1329,7 +1333,7 @@ def reconcile(
         scherlok reconcile --source raw.orders --target mart.orders \\
             --key order_id --window-column order_date --since 2026-12-15
         scherlok reconcile --source raw.line_items --target mart.orders \\
-            --key order_id --sum amount --rollup
+            --key order_id --sum amount=order_total --rollup
     """
     output_lower = output.lower()
     if output_lower not in OUTPUT_FORMATS:

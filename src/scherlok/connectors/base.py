@@ -504,25 +504,33 @@ class BaseConnector(ABC):
         key_columns: Sequence[str],
         window: RowWindow | None = None,
         other_window: RowWindow | None = None,
+        other_key_columns: Sequence[str] | None = None,
     ) -> int:
         """Count the distinct keys of ``table`` that ``other_table`` doesn't have.
 
         An anti-join on every key column. Keys with a NULL part are left out,
         since NULL never equals anything. ``window`` limits the rows of
         ``table`` and ``other_window`` those of ``other_table``; both are
-        needed for neither table to be read in full.
+        needed for neither table to be read in full. ``other_key_columns``
+        names the key in ``other_table``, column for column, when it differs.
         """
         if not key_columns:
             raise ValueError("count_unmatched_keys needs at least one key column.")
+        other_columns = key_columns if other_key_columns is None else other_key_columns
+        if len(other_columns) != len(key_columns):
+            raise ValueError("The key has a different number of columns in each table.")
         statement = _Statement(self, window, other_window)
         keys = [statement.column(column) for column in key_columns]
+        other_keys = [statement.column(column) for column in other_columns]
         selected = ", ".join(f"s.{key}" for key in keys)
         # The outer window comes first in the SQL, so its values are bound first.
         outer_rows = _all_of(
             " AND ".join(f"s.{key} IS NOT NULL" for key in keys), statement.window(window, "s.")
         )
         inner_rows = _all_of(
-            " AND ".join(f"o.{key} = s.{key}" for key in keys),
+            " AND ".join(
+                f"o.{other_key} = s.{key}" for key, other_key in zip(keys, other_keys, strict=True)
+            ),
             statement.window(other_window, "o."),
         )
         row = self._fetch_one(
