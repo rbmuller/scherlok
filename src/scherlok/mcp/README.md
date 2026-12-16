@@ -92,7 +92,7 @@ To have Claude Code check the data on its own after every `dbt run` and `dbt bui
 | `history` | `days?` | anomalies recorded in the last N days |
 | `check` | `fail_on?` | CI-style pass/fail gate (`critical` default, or `warning`) |
 | `verify` | `tables?`, `fail_on?`, `against?`, `ignore?` | read-only pass/fail gate: compares with the baseline, or with another database's (`against`, a scope), saves no profiles or anomalies; lists `tables_without_baseline`, and fails on a named table that is empty or has an all-NULL column or a duplicate key; `ignore=["volume"]` for a build on sampled data |
-| `reconcile` | `source`, `target`, `key_columns?`, `sum_columns?`, `tolerance?` | read-only check that an output table adds up against its input: row counts, keys repeated in the target (join fan-out), keys missing or extra, column totals within an absolute `tolerance`; `passed` is false on any mismatch |
+| `reconcile` | `source`, `target`, `key_columns?`, `sum_columns?`, `tolerance?`, `window_column?`, `since?`, `until?` | read-only check that an output table adds up against its input: row counts, keys repeated in the target (join fan-out), keys missing or extra, column totals within an absolute `tolerance`; with `window_column` and `since`, only the rows in that range, on both tables; `passed` is false on any mismatch |
 
 Typical agent flow: `investigate` once to set the baseline, then `watch` (or
 `check`) on later runs to catch drift. `watch`, `check` and `investigate` save
@@ -127,7 +127,9 @@ listed by `list_tables`, and every key and sum column must exist in both.
 It reads the warehouse only: no profile, anomaly or run is saved. The result
 holds counts and totals, never a key value, and a database error names only
 its type, since its text can quote a row value. Up to 32 key and 32 sum
-columns. See [Reconcile](https://rbmuller.github.io/scherlok/reconcile/).
+columns. On large tables, add `window_column="order_date", since="2026-12-15",
+until="2026-12-16"` to compare one range of rows; the bounds are bound as
+query parameters. See [Reconcile](https://rbmuller.github.io/scherlok/reconcile/).
 
 Baselines and history belong to the database of the configured connection,
 so pointing the server at staging never moves the production baseline, even

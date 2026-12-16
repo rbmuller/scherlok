@@ -6,6 +6,10 @@ This compares a pipeline's output (the target) with its input (the source),
 in the same database: row counts, a key repeated in the target, keys lost or
 added, and column totals.
 
+A window (`Window`) limits both tables to the rows whose column falls in a
+range, so a partitioned or append-only table is not read in full. Its bounds
+arrive as text and are bound as query parameters, never written into SQL.
+
 It reads the warehouse only: nothing is saved to the profile store and no
 run is recorded. Every number reported is a count or a total; no query reads
 a key value back. A database error is reported by its type and never by its
@@ -20,11 +24,18 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, TypeVar
 
 from scherlok.alerter.exitcode import FAIL_ON_CRITICAL, fails_gate
-from scherlok.connectors.base import KEY_STATS, BaseConnector, InvalidTableNameError
+from scherlok.connectors.base import (
+    KEY_STATS,
+    BaseConnector,
+    InvalidTableNameError,
+    RowWindow,
+    is_numeric_type,
+)
 from scherlok.detector.anomaly_types import (
     DUPLICATE_KEYS,
     EXTRA_KEYS,
@@ -41,6 +52,7 @@ from scherlok.detector.fields import (
     make_anomaly,
 )
 from scherlok.detector.severity import Severity
+from scherlok.profiler.freshness import DATE_TYPE, TEMPORAL_TYPE_PREFIXES
 from scherlok.service import ANOMALIES_KEY, anomaly_to_dict, severity_counts
 
 # The finding types, in the order they are reported.
@@ -58,6 +70,18 @@ TABLE_KEY = "table"
 SUMS_KEY = "sums"
 KEY_COLUMNS_KEY = "key"
 SUM_COLUMNS_KEY = "sum"
+WINDOW_KEY = "window"
+WINDOW_SOURCE_COLUMN_KEY = "source_column"
+WINDOW_TARGET_COLUMN_KEY = "target_column"
+WINDOW_SINCE_KEY = "since"
+WINDOW_UNTIL_KEY = "until"
+
+# Substrings that mark a text column in every dialect: varchar, character
+# varying, text, string, nchar.
+TEXT_TYPE_MARKERS = ("char", "text", "string")
+WINDOW_TYPES_HINT = "a date, a timestamp, a number or text"
+UTC_SUFFIX = "z"
+UTC_OFFSET = "+00:00"
 
 # Upper bound on key and on sum columns, which also bounds the output size.
 MAX_COLUMNS = 32
@@ -70,6 +94,29 @@ T = TypeVar("T")
 
 class ReconcileError(RuntimeError):
     """Raised when a reconcile query fails; the message never quotes the database."""
+
+
+@dataclass(frozen=True)
+class Window:
+    """The rows to reconcile: those whose ``column`` is in ``[since, until)``.
+
+    ``since`` and ``until`` are text, as typed or as an agent sent them; they
+    are read against the column's type in each table. The column must hold the
+    same value for a row on both sides (an event or partition date), not a
+    load time, which differs between a source and its target.
+    """
+
+    column: str
+    since: str
+    until: str | None = None
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {
+            WINDOW_SOURCE_COLUMN_KEY: self.column,
+            WINDOW_TARGET_COLUMN_KEY: self.column,
+            WINDOW_SINCE_KEY: self.since,
+            WINDOW_UNTIL_KEY: self.until,
+        }
 
 
 @dataclass
@@ -102,6 +149,7 @@ class ReconcileResult:
     key_columns: list[str]
     sum_columns: list[str]
     tolerance: float
+    window: Window | None = None
     missing_keys: int | None = None
     extra_keys: int | None = None
     anomalies: list[dict] = field(default_factory=list)
@@ -119,6 +167,7 @@ class ReconcileResult:
             KEY_COLUMNS_KEY: list(self.key_columns),
             SUM_COLUMNS_KEY: list(self.sum_columns),
             "tolerance": self.tolerance,
+            WINDOW_KEY: self.window.to_dict() if self.window else None,
             MISSING_KEYS: self.missing_keys,
             EXTRA_KEYS: self.extra_keys,
             "anomaly_count": len(self.anomalies),
@@ -151,6 +200,58 @@ def validate_reconcile_args(
     return keys, sums
 
 
+def validate_window(
+    column: str | None, since: str | None, until: str | None
+) -> Window | None:
+    """Check the window arguments before any query; None when no window was asked for.
+
+    Raises ValueError when a bound comes without a column, or a column without
+    its lower bound. The bounds themselves are read later, against the
+    column's type (`parse_window_value`).
+    """
+    if column is None:
+        if since is not None or until is not None:
+            raise ValueError("A window needs its column: give the window column too.")
+        return None
+    if not column:
+        raise ValueError("Empty window column name.")
+    if since is None:
+        raise ValueError(f"A window on {column} needs a since value to start from.")
+    return Window(column=column, since=since, until=until)
+
+
+def parse_window_value(text: str, column_type: str, bound: str, column: str) -> Any:
+    """Read one window bound as a value of the column's type family.
+
+    A date column takes ``YYYY-MM-DD``. A timestamp column takes ISO 8601,
+    where a date alone is its midnight and a time without a zone is UTC; the
+    result is an aware UTC datetime. A numeric column takes a number, and a
+    text column takes the text as it is. ``bound`` (``since`` or ``until``)
+    and ``column`` only name the value in the error.
+
+    Raises ValueError for text the type can't hold, and for a column of any
+    other type.
+    """
+    normalized = column_type.strip().lower()
+    try:
+        if normalized == DATE_TYPE:
+            return date.fromisoformat(text.strip())
+        if normalized.startswith(TEMPORAL_TYPE_PREFIXES):
+            return _parse_timestamp(text)
+        if is_numeric_type(column_type):
+            return _parse_number(text)
+    except (ValueError, InvalidOperation) as exc:
+        raise ValueError(
+            f"Invalid {bound} value {text!r} for {column}, a {column_type} column."
+        ) from exc
+    if any(marker in normalized for marker in TEXT_TYPE_MARKERS):
+        return text
+    raise ValueError(
+        f"Can't put a window on {column}: its type is {column_type}. "
+        f"Use {WINDOW_TYPES_HINT} column."
+    )
+
+
 def reconcile_tables(
     connector: BaseConnector,
     source: str,
@@ -159,6 +260,7 @@ def reconcile_tables(
     key_columns: Sequence[str] | None = None,
     sum_columns: Sequence[str] | None = None,
     tolerance: float = 0.0,
+    window: Window | None = None,
 ) -> ReconcileResult:
     """Compare ``target`` with the ``source`` it was built from, in one database.
 
@@ -167,29 +269,33 @@ def reconcile_tables(
     rows with a NULL in a key column are counted apart (``null_keys``) and
     never matched. With ``sum_columns``: each column's total, which may
     differ by at most ``tolerance`` (absolute, inclusive; a total with no
-    non-NULL value counts as 0). Saves nothing.
+    non-NULL value counts as 0). With a ``window``, every one of those reads
+    only its rows, on both sides. Saves nothing.
 
-    Raises ValueError for invalid arguments or table names, and
-    ReconcileError when a query fails.
+    Raises ValueError for invalid arguments, table names or window bounds,
+    and ReconcileError when a query fails.
     """
     keys, sums = validate_reconcile_args(source, target, key_columns, sum_columns, tolerance)
-    source_totals = _table_totals(connector, source, keys, sums)
-    target_totals = _table_totals(connector, target, keys, sums)
+    source_rows = _row_window(connector, source, window)
+    target_rows = _row_window(connector, target, window)
+    source_totals = _table_totals(connector, source, keys, sums, source_rows)
+    target_totals = _table_totals(connector, target, keys, sums, target_rows)
     result = ReconcileResult(
         source=source_totals,
         target=target_totals,
         key_columns=keys,
         sum_columns=sums,
         tolerance=tolerance,
+        window=window,
     )
     if keys:
         result.missing_keys = _run_query(
             f"count the keys of {source} missing from {target}",
-            connector.count_unmatched_keys, source, target, keys,
+            connector.count_unmatched_keys, source, target, keys, source_rows, target_rows,
         )
         result.extra_keys = _run_query(
             f"count the keys of {target} missing from {source}",
-            connector.count_unmatched_keys, target, source, keys,
+            connector.count_unmatched_keys, target, source, keys, target_rows, source_rows,
         )
     result.anomalies = _findings(result)
     return result
@@ -251,16 +357,69 @@ def _run_query(step: str, query: Callable[..., T], *args: Any) -> T:
         ) from exc
 
 
+def _row_window(
+    connector: BaseConnector, table: str, window: Window | None
+) -> RowWindow | None:
+    """``window`` as values the connector can bind against ``table``'s column."""
+    if window is None:
+        return None
+    column_type = _run_query(
+        f"read the type of {window.column} in {table}",
+        connector.get_column_type, table, window.column,
+    )
+    if column_type is None:
+        raise ValueError(f"Window column {window.column} not found in {table}.")
+    since = parse_window_value(window.since, column_type, WINDOW_SINCE_KEY, window.column)
+    until = None
+    if window.until is not None:
+        until = parse_window_value(window.until, column_type, WINDOW_UNTIL_KEY, window.column)
+        if until <= since:
+            raise ValueError(
+                f"The window on {window.column} is empty: until ({window.until}) "
+                f"must come after since ({window.since})."
+            )
+    return RowWindow(
+        column=window.column,
+        since=connector.window_parameter(since, column_type),
+        until=None if until is None else connector.window_parameter(until, column_type),
+    )
+
+
+def _parse_timestamp(text: str) -> datetime:
+    value = text.strip()
+    if value.lower().endswith(UTC_SUFFIX):
+        value = value[: -len(UTC_SUFFIX)] + UTC_OFFSET
+    moment = datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _parse_number(text: str) -> int | Decimal:
+    value = text.strip()
+    try:
+        return int(value)
+    except ValueError:
+        number = Decimal(value)
+    if not number.is_finite():
+        raise ValueError(f"{text!r} is not a finite number")
+    return number
+
+
 def _table_totals(
-    connector: BaseConnector, table: str, keys: list[str], sums: list[str]
+    connector: BaseConnector,
+    table: str,
+    keys: list[str],
+    sums: list[str],
+    rows: RowWindow | None = None,
 ) -> TableTotals:
     stats = _run_query(
-        f"count the rows and keys of {table}", connector.get_key_stats, table, keys
+        f"count the rows and keys of {table}", connector.get_key_stats, table, keys, rows
     )
     totals = TableTotals(table=table, **stats)
     if sums:
         totals.sums = _run_query(
-            f"sum the columns of {table}", connector.get_column_sums, table, sums
+            f"sum the columns of {table}", connector.get_column_sums, table, sums, rows
         )
     return totals
 

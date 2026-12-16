@@ -55,7 +55,7 @@ NUMERIC_DATA_TYPES = {
 class DuckDBConnector(BaseConnector):
     """Connector for local DuckDB databases."""
 
-    INCREMENT_PARAMETER_PLACEHOLDER = "?"
+    PARAMETER_PLACEHOLDER = "?"
 
     def __init__(self, connection_string: str) -> None:
         super().__init__(connection_string)
@@ -266,8 +266,15 @@ class DuckDBConnector(BaseConnector):
 
         return result
 
-    def _parameter_placeholder(self) -> str:
-        return self.INCREMENT_PARAMETER_PLACEHOLDER
+    def _parameter_placeholder(self, index: int = 0) -> str:
+        return self.PARAMETER_PLACEHOLDER
+
+    def _default_schema(self) -> str:
+        return MAIN_SCHEMA
+
+    def _catalog_match(self, field: str, placeholder: str) -> str:
+        """DuckDB resolves names without regard to case, so the catalog lookup does too."""
+        return f"LOWER({field}) = LOWER({placeholder})"
 
     def _watermark_placeholder(self, data_type: object) -> str:
         if str(data_type or "").strip().upper() == "TIMESTAMP_NS":

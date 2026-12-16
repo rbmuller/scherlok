@@ -97,6 +97,9 @@ class MySQLConnector(BaseConnector):
         """The database named in the connection string."""
         return urlparse(self.connection_string).path.lstrip("/")
 
+    def _default_schema(self) -> str:
+        return self._database()
+
     def namespace(self) -> RelationNamespace:
         """In MySQL a schema is a database; dbt names it as the schema."""
         return RelationNamespace(schema=self._database())

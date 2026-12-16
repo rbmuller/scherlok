@@ -27,7 +27,7 @@ from scherlok.alerter.exitcode import FAIL_ON_CRITICAL, fails_gate, normalize_fa
 from scherlok.config import ENV_CONNECTION, ScherlokConfig
 from scherlok.connectors import get_connector
 from scherlok.connectors.base import BaseConnector
-from scherlok.reconcile import reconcile_tables, validate_reconcile_args
+from scherlok.reconcile import reconcile_tables, validate_reconcile_args, validate_window
 from scherlok.runs import (
     COMMAND_CHECK,
     COMMAND_VERIFY,
@@ -383,6 +383,9 @@ def reconcile(
     key_columns: list[str] | None = None,
     sum_columns: list[str] | None = None,
     tolerance: float = 0.0,
+    window_column: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
 ) -> dict[str, Any]:
     """Check that an output table adds up against the input it was built from.
 
@@ -395,14 +398,23 @@ def reconcile(
     Returns counts and totals only, never a key value; `passed` is false on
     any mismatch, each a CRITICAL anomaly with a fix hint. Both tables must
     be listed by `list_tables`.
+
+    To compare only part of two large tables, name a `window_column` both
+    have, holding the same value for a row in each (an event or partition
+    date, not a load time), with `since` (included) and optionally `until`
+    (excluded), such as "2026-12-15" and "2026-12-16". Every check then reads
+    only those rows. The bounds are bound as query parameters.
     """
     keys, sums = validate_reconcile_args(source, target, key_columns, sum_columns, tolerance)
+    window = validate_window(window_column, since, until)
     connector = _connect()
     select_tables([source, target], connector.list_tables())
+    window_columns = [window.column] if window else []
     for table in (source, target):
-        _require_columns(connector, table, [*keys, *sums])
+        _require_columns(connector, table, [*keys, *sums, *window_columns])
     result = reconcile_tables(
-        connector, source, target, key_columns=keys, sum_columns=sums, tolerance=tolerance
+        connector, source, target,
+        key_columns=keys, sum_columns=sums, tolerance=tolerance, window=window,
     )
     payload = result.to_dict()
     payload["truncated"] = len(payload[ANOMALIES_KEY]) > MAX_ANOMALIES

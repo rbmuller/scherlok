@@ -26,7 +26,34 @@ Every finding is CRITICAL, and any finding exits 1: an output that doesn't add u
 - **`--tolerance`** is the largest absolute difference allowed between two totals, inclusive; the default 0 means exact. Totals are compared as decimals: a `DECIMAL` column is exact, and a floating-point total is taken at the value it prints as, so `100.01` against `100.0` differs by exactly `0.01`. Floating-point sums depend on the order rows are added, so give a `DOUBLE` or `FLOAT64` column a small tolerance such as `1e-6`. A negative, NaN or infinite tolerance is rejected.
 - **Table names** may be qualified: `orders` (the connection's default schema or dataset), `raw.orders`, or `db.raw.orders` (`project.dataset.table` on BigQuery; MySQL takes `database.table` at most). A dot always separates parts. Every name is quoted by the connector, never pasted into SQL as typed.
 
-The source and the target must be the same database in this version. Comparing across connections, partition filters and a config file of many table pairs are follow-ups.
+The source and the target must be the same database in this version. Comparing across connections and a config file of many table pairs are follow-ups.
+
+## A window of rows
+
+On a partitioned or append-only table, only the latest load is in question, and reading every partition on every run is slow and, on BigQuery, billed. A window limits every check to a range of rows, on both tables:
+
+```bash
+scherlok reconcile --source raw.orders --target mart.orders --key order_id --sum amount \
+  --window-column order_date --since 2026-12-15 --until 2026-12-16
+```
+
+- **`--window-column`** names a column both tables have. It must hold the same value for a row on both sides: an event or partition date, not a load time, which differs between a source and its target. A row dated differently on each side shows up as a missing key in one window and an extra key in another.
+- **`--since`** is included and **`--until`** is excluded. Without `--until` the window is open-ended.
+- **The column's type decides how the bounds are read:**
+
+    | Column | Bound | Example |
+    |---|---|---|
+    | date | `YYYY-MM-DD` | `2026-12-15` |
+    | timestamp | ISO 8601; a date alone is its midnight | `2026-12-15T06:00:00Z` |
+    | number | a number, such as a batch id | `4812` |
+    | text | the text as given, compared as text | `2026-12-15` |
+
+    Any other type is refused. A timestamp without a zone is read as UTC. In a column without a time zone it is compared with the values as they are stored.
+
+- **The bounds are never written into the SQL.** They are bound as query parameters, so a quote in a bound is only a character. There is no free-form `--where`.
+- **One more query per table** reads the column's type from `information_schema`, before any table is read.
+
+A scheduler passes the dates: in Airflow, `--since {{ ds }} --until {{ next_ds }}`.
 
 ## Output
 
@@ -42,6 +69,7 @@ The text output puts the two tables side by side (rows, NULL keys, distinct keys
   "key": ["order_id"],
   "sum": ["amount"],
   "tolerance": 0.001,
+  "window": null,
   "missing_keys": 0,
   "extra_keys": 0,
   "anomaly_count": 3,
@@ -65,7 +93,7 @@ The text output puts the two tables side by side (rows, NULL keys, distinct keys
 }
 ```
 
-The `anomalies` above are cut to one; the run also reports `row_count_mismatch` and `sum_mismatch`. Each finding carries the [structured fields](ci-cd.md#structured-anomaly-fields) every anomaly has. `baseline` is the source's value and `current` the target's, except for `missing_keys` and `extra_keys`, where `current` is the number of keys without a match and `baseline` is the 0 expected. `duplicate_rows` counts the rows beyond the first for each key; with `--key` absent, the key fields are `null`.
+The `anomalies` above are cut to one; the run also reports `row_count_mismatch` and `sum_mismatch`. Each finding carries the [structured fields](ci-cd.md#structured-anomaly-fields) every anomaly has. `baseline` is the source's value and `current` the target's, except for `missing_keys` and `extra_keys`, where `current` is the number of keys without a match and `baseline` is the 0 expected. `duplicate_rows` counts the rows beyond the first for each key; with `--key` absent, the key fields are `null`. With a window, `window` holds its column on each side and the bounds as given: `{"source_column": "order_date", "target_column": "order_date", "since": "2026-12-15", "until": "2026-12-16"}`.
 
 **Exit code:** 1 on any finding, or on an error such as a missing connection, an unknown table or column, or an invalid flag; 0 otherwise.
 
@@ -76,7 +104,7 @@ The `anomalies` above are cut to one; the run also reports `row_count_mismatch` 
 
 ## Cost on BigQuery and Snowflake
 
-Reconcile scans both tables in full on every run. Per run, it issues:
+Without a window, reconcile scans both tables in full on every run. Per run, it issues:
 
 | Query | Reads |
 |---|---|
@@ -84,8 +112,13 @@ Reconcile scans both tables in full on every run. Per run, it issues:
 | Totals, once per table, with `--sum` | the sum columns |
 | Anti-join, twice (missing and extra keys), with `--key` | the key columns of both tables |
 
-On BigQuery, which bills bytes scanned, that is about three reads of each table's key columns plus one of each sum column. On Snowflake there is no per-byte charge, but the warehouse runs for the duration of the two anti-joins, which dominate on large tables. Run it on the tables a build just wrote rather than on a schedule over everything, and try it on a small pair first. There is no partition filter yet, so a reconcile of a partitioned table reads every partition.
+On BigQuery, which bills bytes scanned, that is about three reads of each table's key columns plus one of each sum column. On Snowflake there is no per-byte charge, but the warehouse runs for the duration of the two anti-joins, which dominate on large tables. Run it on the tables a build just wrote rather than on a schedule over everything, and try it on a small pair first.
+
+With [a window](#a-window-of-rows), every one of those queries filters both tables on the window column. How much that saves depends on the warehouse pruning partitions with a bound parameter:
+
+- **BigQuery** prunes on a filter that compares the partitioning column with a constant. The window's bounds are query parameters, and this has not been measured on a partitioned table yet: check the bytes billed on a first run, or with a dry run of the same filter, before relying on it. The two type lookups read `INFORMATION_SCHEMA.COLUMNS`, which bills a 10 MB minimum each.
+- **Snowflake** prunes micro-partitions on the filter, most on a column the table is clustered by.
 
 ## From an agent
 
-The MCP server exposes the same check as the read-only tool `reconcile(source, target, key_columns, sum_columns, tolerance)`, with the same result. Both tables must be listed by `list_tables`, and every key and sum column must exist in both; see [MCP server](mcp.md).
+The MCP server exposes the same check as the read-only tool `reconcile(source, target, key_columns, sum_columns, tolerance, window_column, since, until)`, with the same result. Both tables must be listed by `list_tables`, and every key, sum and window column must exist in both; see [MCP server](mcp.md).
