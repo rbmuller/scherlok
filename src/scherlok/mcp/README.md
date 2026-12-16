@@ -130,7 +130,8 @@ its type, since its text can quote a row value. Up to 32 key and 32 sum
 columns. On large tables, add `window_column="order_date", since="2026-12-15",
 until="2026-12-16"` to compare one range of rows; the bounds are bound as
 query parameters. When the target is an aggregate with one row per key of the
-source, pass `rollup=True`. See [Reconcile](https://rbmuller.github.io/scherlok/reconcile/).
+source, pass `rollup=True`. A column the two tables name differently is
+given as `"source=target"`, such as `sum_columns=["amount=gross_amount"]`. See [Reconcile](https://rbmuller.github.io/scherlok/reconcile/).
 
 Baselines and history belong to the database of the configured connection,
 so pointing the server at staging never moves the production baseline, even
