@@ -94,3 +94,36 @@ def test_cli_prints_json_and_reports_missing_schema(tmp_path, monkeypatch):
     assert result.exit_code == 0
     assert json.loads(result.stdout)["name"] == "orders"
     assert runner.invoke(cli.app, ["contract", "missing"]).exit_code == 1
+
+def test_real_duckdb_file_history_drafts_without_warehouse(tmp_path, monkeypatch):
+    pytest.importorskip("duckdb")
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+    from scherlok.service import profile_and_detect
+
+    database = tmp_path / "warehouse.duckdb"
+    connector = DuckDBConnector("duckdb://:memory:")
+    # Exercise the real file through the connector on Windows and Unix alike.
+    monkeypatch.setattr(connector, "_database_path", lambda: str(database))
+    assert connector.connect()
+    store = ProfileStore(tmp_path / "profiles.db", scope="test")
+    try:
+        connector._conn.execute("CREATE TABLE orders (id INTEGER NOT NULL, label VARCHAR)")
+        connector._conn.execute("INSERT INTO orders SELECT i, 'ok' FROM range(20) t(i)")
+        for _ in range(6):
+            profile_and_detect(connector, store, "orders")
+        connector.close()
+        monkeypatch.setattr(connector, "connect", lambda: pytest.fail("warehouse accessed"))
+        doc = draft_contract(store, "orders", "test")
+        fixture = Path(__file__).parent / "fixtures/odcs-json-schema-v3.2.0.json"
+        jsonschema.validate(doc, json.loads(fixture.read_text()))
+        properties = {p["name"]: p for p in doc["schema"][0]["properties"]}
+        assert properties["id"]["required"] is True
+        assert properties["id"]["physicalType"] == "INTEGER"
+        assert {q["metric"] for q in properties["id"]["quality"]} == {
+            "nullValues", "duplicateValues"
+        }
+        assert doc["schema"][0]["quality"][0]["mustBe"] == 20
+    finally:
+        connector.close()
+        store.close()
