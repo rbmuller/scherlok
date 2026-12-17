@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Contract drafts** — `scherlok contract TABLE` and the MCP tool propose ODCS v3.2.0 contracts from stored aggregates for review. ([#167](https://github.com/rbmuller/scherlok/issues/167))
+
 ## [1.6.0] — 2026-12-17
 
 ### Added
