@@ -44,6 +44,10 @@
   },
   "tools": [
     {
+      "name": "contract",
+      "description": "Draft an ODCS contract from stored profiles for human review"
+    },
+    {
       "name": "list_tables",
       "description": "List the tables visible to the configured warehouse connection"
     },

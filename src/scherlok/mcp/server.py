@@ -451,7 +451,18 @@ def _require_columns(connector: BaseConnector, table: str, columns: list[str]) -
         raise ValueError(f"Columns not found in {table}: {missing}")
 
 
-_TOOLS = [list_tables, investigate, watch, status, history, check, verify, reconcile]
+def contract(table: str) -> dict[str, Any]:
+    """Draft an ODCS contract from stored aggregates. No warehouse connection is opened."""
+    from scherlok.contract import draft_contract
+
+    conn = _resolve_connection()
+    store = _open_store(conn)
+    try:
+        return draft_contract(store, table, connection_scope(conn))
+    finally:
+        store.close()
+
+_TOOLS = [contract, list_tables, investigate, watch, status, history, check, verify, reconcile]
 
 
 def _installed_mcp_version() -> str | None:

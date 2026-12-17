@@ -2704,5 +2704,35 @@ def version() -> None:
     console.print(f"scherlok [bold]{__version__}[/bold]")
 
 
+@app.command()
+def contract(
+    table: str,
+    output: Path | None = typer.Option(None, "--output", help="Write JSON to this file."),
+) -> None:
+    """Draft an ODCS contract from stored profiles for human review."""
+    from scherlok.contract import draft_contract
+
+    conn = ScherlokConfig.load().get_connection_string()
+    if not conn:
+        out_error("Configure a connection with scherlok connect first.")
+        raise typer.Exit(1)
+    store = _open_store(conn)
+    try:
+        document = draft_contract(store, table, connection_scope(conn))
+        rendered = json.dumps(document, indent=2) + "\n"
+        if output:
+            output.write_text(rendered, encoding="utf-8")
+        else:
+            typer.echo(rendered, nl=False)
+        if not any("quality" in obj for obj in document["schema"]) and not any(
+            "quality" in prop for obj in document["schema"] for prop in obj["properties"]
+        ):
+            typer.echo("No learned rules: insufficient or unusable history.", err=True)
+    except (ValueError, OSError) as exc:
+        out_error(str(exc))
+        raise typer.Exit(1) from exc
+    finally:
+        store.close()
+
 if __name__ == "__main__":
     app()
