@@ -159,3 +159,16 @@ def test_resolve_duckdb_path_survives_url_characters(tmp_path):
 
     expected = (project / "build #2" / "wh.duckdb").resolve()
     assert DuckDBConnector(conn)._database_path().replace("//", "/", 1) == expected.as_posix()
+
+
+def test_resolve_duckdb_profile_with_schema(tmp_path):
+    from scherlok.connectors.duckdb import DuckDBConnector
+    from scherlok.service import connection_scope
+
+    project, profiles = _project_with_profile(
+        tmp_path, "      type: duckdb\n      path: warehouse.duckdb\n      schema: 'Dev space'\n"
+    )
+    conn = resolve_connection_string(project, profiles_dir=profiles)
+    assert conn.endswith("/@schema/Dev%20space")
+    assert DuckDBConnector(conn).schema == "Dev space"
+    assert connection_scope(conn).endswith("/@schema/Dev%20space")
