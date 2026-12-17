@@ -271,7 +271,7 @@ Prefer staying inside dbt? Install Scherlok as a dbt package for native data qua
 # packages.yml
 packages:
   - git: https://github.com/rbmuller/scherlok.git
-    revision: v1.5.0
+    revision: v1.6.0
 ```
 
 Once the dbt Package Hub listing lands ([dbt-labs/hubcap#456](https://github.com/dbt-labs/hubcap/pull/456)), this becomes `package: rbmuller/scherlok` with `version: [">=1.0.0", "<2.0.0"]`.
@@ -421,6 +421,8 @@ scherlok connect duckdb:///path/to/file.db
 # Select a non-default schema (URL-encode special characters in its name):
 scherlok connect duckdb:///path/to/file.db/@schema/dev
 # dbt-duckdb profiles also use the target schema automatically.
+# MotherDuck: set motherduck_token in the environment first
+scherlok connect duckdb://md:my_db
 ```
 
 The connection string names the dataset or schema, and every table in it is monitored. To monitor only some, name them when you connect: `scherlok connect bigquery://project-id/dataset-name --table orders --table customers`. 📖 [Choosing the tables →](https://rbmuller.github.io/scherlok/getting-started/#choosing-the-tables)

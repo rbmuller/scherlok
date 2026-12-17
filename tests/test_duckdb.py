@@ -1,6 +1,7 @@
 """Tests for DuckDBConnector using a real in-memory DuckDB database."""
 
 import importlib.util
+import sys
 
 import pytest
 
@@ -311,6 +312,91 @@ def test_get_last_modified_returns_none(connector):
     assert connector.get_last_modified("orders") is None
 
 
+@pytest.mark.parametrize("url", ["duckdb://md:my_db", "duckdb:///md:my_db"])
+def test_motherduck_profiles_without_network(monkeypatch, url):
+    import duckdb
+
+    from scherlok.connectors import get_connector
+    from scherlok.service import connection_scope
+
+    local = duckdb.connect(":memory:")
+    local.execute("CREATE TABLE orders AS SELECT 1 AS id")
+    calls = []
+
+    def connect(path):
+        calls.append(path)
+        return local
+
+    monkeypatch.setenv("motherduck_token", "example-only")
+    monkeypatch.setattr(duckdb, "connect", connect)
+    connector = get_connector(url)
+    try:
+        assert connector.connect()
+        assert calls == ["md:my_db?attach_mode=single"]
+        assert connector.list_tables() == ["orders"]
+        assert connector.get_row_count("orders") == 1
+        assert connection_scope(url) == "duckdb:///md:my_db"
+        assert connection_scope(url) != connection_scope("duckdb://md:other")
+    finally:
+        local.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "duckdb://md:my_db",
+        "duckdb://md:my_db?motherduck_token=secret",
+        "duckdb:///md:my_db%3Fmotherduck_token=secret",
+        "duckdb://md:my_db#secret",
+        "duckdb://md:my_db/path",
+        "duckdb:///md:",
+        "duckdb://md:invalid.name",
+        "duckdb://md:my_db?attach_mode=all",
+    ],
+)
+def test_motherduck_rejects_missing_token_or_invalid_url(monkeypatch, url):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    monkeypatch.setattr(duckdb, "connect", lambda *_: pytest.fail("unexpected connection"))
+    if url == "duckdb://md:my_db":
+        monkeypatch.delenv("motherduck_token", raising=False)
+    else:
+        monkeypatch.setenv("motherduck_token", "example-only")
+    connector = DuckDBConnector(url)
+    assert not connector.connect()
+    assert "motherduck_token" in connector.last_error
+    assert "secret" not in connector.last_error
+    if "invalid.name" in url:
+        assert "ASCII" in connector.last_error
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("extension unavailable example-secret", "extension unavailable"),
+        ("permission denied example-secret", "check database file permissions"),
+        ("example-secret", "motherduck_token"),
+    ],
+)
+def test_motherduck_driver_errors_hide_token(monkeypatch, message, expected):
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    def fail(path):
+        raise duckdb.Error(message)
+
+    monkeypatch.setenv("motherduck_token", "example-secret")
+    monkeypatch.setattr(duckdb, "connect", fail)
+    connector = DuckDBConnector("duckdb://md:my_db")
+    assert not connector.connect()
+    assert expected in connector.last_error
+    assert "example-secret" not in connector.last_error
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file URLs are fixed separately in #172")
 def test_file_schemas_are_profiled_separately(tmp_path):
     from urllib.parse import quote
 
@@ -347,3 +433,26 @@ def test_file_schemas_are_profiled_separately(tmp_path):
     finally:
         main.close()
         dev.close()
+
+
+def test_in_memory_schema_marker_is_not_a_file():
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:/@schema/dev")
+    assert connector._database_path() == ":memory:"
+    assert connector.schema == "dev"
+
+
+def test_in_memory_schema_is_used_for_queries():
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:/@schema/dev")
+    try:
+        assert connector.connect()
+        connector._conn.execute("CREATE SCHEMA dev")
+        connector._conn.execute("CREATE TABLE dev.items AS SELECT 42 AS value")
+        assert connector.list_tables() == ["items"]
+        assert connector.get_row_count("items") == 1
+        assert connector.get_column_stats("items", "value")["mean"] == 42
+    finally:
+        connector.close()

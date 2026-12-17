@@ -1,6 +1,6 @@
 """DuckDB connector using duckdb."""
 
-import re
+import os
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
@@ -28,7 +28,10 @@ from scherlok.connectors.base import (
     RelationNamespace,
     quote_ansi_identifier,
 )
-from scherlok.duckdb_url import MAIN_SCHEMA, SCHEMA_PATH_MARKER
+from scherlok.connectors.duckdb_url import MAIN_SCHEMA, SCHEMA_PATH_MARKER
+from scherlok.connectors.motherduck import MD_PREFIX, motherduck_path
+
+TOKEN_ENV = "motherduck_token"
 
 # A TIMESTAMPTZ value needs pytz to reach Python, which Scherlok doesn't
 # install; cast to TIMESTAMP in a UTC session, it arrives as UTC wall time.
@@ -53,15 +56,14 @@ NUMERIC_DATA_TYPES = {
 
 
 class DuckDBConnector(BaseConnector):
-    """Connector for local DuckDB databases."""
+    """Connector for local DuckDB and MotherDuck databases."""
 
     PARAMETER_PLACEHOLDER = "?"
 
     def __init__(self, connection_string: str) -> None:
         super().__init__(connection_string)
         self._conn: Any = None
-        path = urlparse(connection_string).path
-        _, marker, schema = path.rpartition(SCHEMA_PATH_MARKER)
+        _, marker, schema = urlparse(connection_string).path.rpartition(SCHEMA_PATH_MARKER)
         self._schema = unquote(schema) if marker else None
 
     @property
@@ -71,10 +73,27 @@ class DuckDBConnector(BaseConnector):
     def connect(self) -> bool:
         """Validate and establish connection to DuckDB."""
         try:
-            self._conn = duckdb.connect(self._database_path())
+            path = self._database_path()
+        except ValueError as exc:
+            self._last_error = str(exc)
+            return False
+
+        token = ""
+        if path.startswith(MD_PREFIX):
+            token = os.getenv(TOKEN_ENV, "").strip()
+            if not token:
+                self._last_error = f"Set {TOKEN_ENV} in the environment."
+                return False
+            # Only expose the selected database to information_schema.
+            path += "?attach_mode=single"
+        try:
+            self._conn = duckdb.connect(path)
             return True
         except duckdb.Error as exc:
-            self._last_error = self._classify_error(str(exc))
+            message = str(exc)
+            if token:
+                message = message.replace(token, "").strip() or f"Check {TOKEN_ENV} and access."
+            self._last_error = self._classify_error(message)
             return False
 
     def close(self) -> None:
@@ -86,18 +105,27 @@ class DuckDBConnector(BaseConnector):
     def _database_path(self) -> str:
         """Return the DuckDB database path from a duckdb:// connection string."""
         parsed = urlparse(self.connection_string)
-        if parsed.netloc == ":memory:" or parsed.path == "/:memory:":
+        if parsed.scheme == "duckdb" and (
+            parsed.netloc.lower().startswith(MD_PREFIX)
+            or parsed.path.lower().startswith("/" + MD_PREFIX)
+        ):
+            path = motherduck_path(self.connection_string)
+            if not path:
+                raise ValueError(
+                    "MotherDuck names allow only ASCII letters, digits, underscores and hyphens. "
+                    f"Set {TOKEN_ENV} in the environment only."
+                )
+            return path
+        path, marker, _ = parsed.path.rpartition(SCHEMA_PATH_MARKER)
+        path = path if marker else parsed.path
+        if parsed.netloc == ":memory:" or path == "/:memory:":
             return ":memory:"
         if parsed.scheme == "duckdb" and parsed.netloc:
             raise ValueError(
-                f"Invalid duckdb URL: {self.connection_string!r}. "
+                "Invalid duckdb URL. "
                 "Use 'duckdb:///path/to/file.db' or 'duckdb:///:memory:'."
             )
-        path, marker, _ = parsed.path.rpartition(SCHEMA_PATH_MARKER)
-        decoded = unquote(path if marker else parsed.path)
-        if re.match(r"^/+[A-Za-z]:[/\\]", decoded):
-            decoded = decoded.lstrip("/")
-        return decoded
+        return unquote(path)
 
     @staticmethod
     def _classify_error(message: str) -> str:
@@ -118,7 +146,9 @@ class DuckDBConnector(BaseConnector):
         """Quote a DuckDB identifier."""
         return quote_ansi_identifier(identifier)
 
-    def _fetch_one(self, sql: str, parameters: Sequence[Any] | None = None) -> dict[str, Any]:
+    def _fetch_one(
+        self, sql: str, parameters: Sequence[Any] | None = None
+    ) -> dict[str, Any]:
         """Run ``sql`` and return its single row keyed by column alias."""
         cursor = (
             self._conn.execute(sql, parameters)
@@ -204,9 +234,10 @@ class DuckDBConnector(BaseConnector):
         *,
         freshness_column: str | None = None,
         after: date | datetime | str | None = None,
+        until: datetime | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Calculate column statistics in one query per chunk of columns."""
-        if freshness_column is not None or after is not None:
+        if freshness_column is not None or after is not None or until is not None:
             self._conn.execute(SET_UTC_SESSION_SQL)
             return BaseConnector.get_table_stats(
                 self,
@@ -214,6 +245,7 @@ class DuckDBConnector(BaseConnector):
                 columns,
                 freshness_column=freshness_column,
                 after=after,
+                until=until,
             )
         result: dict[str, dict] = {}
         quoted_table = self._quote_listed_table(table)
@@ -292,15 +324,21 @@ class DuckDBConnector(BaseConnector):
         """DuckDB resolves names without regard to case, so the catalog lookup does too."""
         return f"LOWER({field}) = LOWER({placeholder})"
 
-    def _watermark_placeholder(self, data_type: object) -> str:
+    def _watermark_placeholder(self, data_type: object, *, index: int = 0) -> str:
         if str(data_type or "").strip().upper() == "TIMESTAMP_NS":
             return "CAST(? AS TIMESTAMP_NS)"
-        return super()._watermark_placeholder(data_type)
+        return super()._watermark_placeholder(data_type, index=index)
 
     def get_latest_timestamp(self, table: str, column: str, data_type: object = None) -> Any:
         """``MAX(column)`` as a UTC timestamp without time zone; a DATE becomes its midnight."""
         self._conn.execute(SET_UTC_SESSION_SQL)
         return super().get_latest_timestamp(table, column, data_type)
+
+    def get_latest_increment_timestamp(
+        self, table: str, column: str, data_type: object, until: datetime
+    ) -> Any:
+        self._conn.execute(SET_UTC_SESSION_SQL)
+        return super().get_latest_increment_timestamp(table, column, data_type, until)
 
     def _latest_value(self, quoted_column: str) -> str:
         return f"CAST(MAX({quoted_column}) AS TIMESTAMP)"

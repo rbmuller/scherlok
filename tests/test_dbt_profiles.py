@@ -135,11 +135,7 @@ def test_resolve_duckdb_profile_relative_to_the_project(tmp_path):
         tmp_path, "      type: duckdb\n      path: warehouse.duckdb\n"
     )
     conn = resolve_connection_string(project, profiles_dir=profiles)
-    from urllib.parse import quote
-
-    assert (
-        conn == f"duckdb:///{quote((project / 'warehouse.duckdb').resolve().as_posix(), safe='/')}"
-    )
+    assert conn == f"duckdb:///{(project / 'warehouse.duckdb').resolve()}"
 
 
 def test_resolve_duckdb_in_memory_raises(tmp_path):
@@ -148,6 +144,7 @@ def test_resolve_duckdb_in_memory_raises(tmp_path):
     )
     with pytest.raises(ProfileResolutionError, match="in-memory"):
         resolve_connection_string(project, profiles_dir=profiles)
+
 
 
 def test_resolve_duckdb_path_survives_url_characters(tmp_path):

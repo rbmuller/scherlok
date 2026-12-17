@@ -418,15 +418,17 @@ class BigQueryConnector(BaseConnector):
         *,
         freshness_column: str | None = None,
         after: date | datetime | str | None = None,
+        until: datetime | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Calculate statistics in one billed query per chunk of columns."""
-        if freshness_column is not None or after is not None:
+        if freshness_column is not None or after is not None or until is not None:
             return BaseConnector.get_table_stats(
                 self,
                 table,
                 columns,
                 freshness_column=freshness_column,
                 after=after,
+                until=until,
             )
         result: dict[str, dict] = {}
         fqn = self._quote_dataset_table(table)
