@@ -2706,39 +2706,59 @@ def version() -> None:
 @app.command(name="dbt-audit")
 def dbt_audit(
     project_dir: str = typer.Option(".", "--project-dir"),
+    profiles_dir: str = typer.Option(
+        None, "--profiles-dir", help="Path to dir containing profiles.yml."
+    ),
+    target: str = typer.Option(None, "--target", help="dbt target to use."),
     select: list[str] = typer.Option(
         ..., "--select", help="Production selector; repeat for each job."
     ),
-    fail_on: bool = typer.Option(False, "--fail-on", help="Exit 1 for unselected error tests."),
+    include_packages: bool = typer.Option(
+        False, "--include-packages", help="Include tests and models from installed packages."
+    ),
+    fail_on: str = typer.Option(
+        None, "--fail-on", help="Exit 1 for unselected tests at severity error or warn."
+    ),
     output: str = typer.Option("text", "--output"),
 ) -> None:
     """Audit which manifest tests the production selectors run."""
     from scherlok.dbt.audit import audit_tests, fails_audit, selected_tests
     from scherlok.dbt.manifest import load_manifest
+    from scherlok.output import set_stderr
 
-    if output not in ("text", "json"):
-        typer.echo("Use --output text or json.", err=True)
+    output_lower = output.lower()
+    if output_lower not in OUTPUT_FORMATS:
+        out_error(
+            f"[red]Invalid --output value '{rich_escape(output)}'. Use 'text' or 'json'.[/red]"
+        )
         raise typer.Exit(1)
+    json_mode = output_lower == OUTPUT_JSON
+    if json_mode:
+        set_stderr(True)
     try:
-        selected = selected_tests(project_dir, select)
-        manifest = load_manifest(project_dir)
-        report = audit_tests(manifest, selected)
-    except (OSError, ValueError) as exc:
-        if output == "json":
-            typer.echo(json.dumps({"error": str(exc)}))
+        if fail_on is not None and fail_on.lower() not in ("error", "warn"):
+            out_error("[red]Invalid --fail-on value. Use 'error' or 'warn'.[/red]")
+            raise typer.Exit(1)
+        try:
+            manifest = load_manifest(project_dir)
+            selected = selected_tests(project_dir, select, profiles_dir, target)
+            report = audit_tests(manifest, selected, include_packages=include_packages)
+        except (OSError, ValueError) as exc:
+            out_error(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(1) from exc
+        if json_mode:
+            print(json.dumps(report))
         else:
-            typer.echo(str(exc), err=True)
-        raise typer.Exit(1) from exc
-    if output == "json":
-        typer.echo(json.dumps(report))
-    else:
-        typer.echo("Tests not selected:")
-        for test in report["unselected_tests"]:
-            typer.echo(f"  {test['severity']} {test['unique_id']} ({', '.join(test['tags'])})")
-        typer.echo("Models without selected tests (exposed first):")
-        for model in report["uncovered_models"]:
-            typer.echo(f"  {model}")
-    if fail_on and fails_audit(report):
+            typer.echo("Tests not selected:")
+            for test in report["unselected_tests"]:
+                typer.echo(f"  {test['severity']} {test['unique_id']} ({', '.join(test['tags'])})")
+            typer.echo("Models without selected tests (exposed first):")
+            for model in report["uncovered_models"]:
+                typer.echo(f"  {model}")
+    finally:
+        if json_mode:
+            set_stderr(False)
+    if fail_on is not None and fails_audit(report, fail_on.lower()):
         raise typer.Exit(1)
 
 if __name__ == "__main__":

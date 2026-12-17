@@ -173,5 +173,5 @@ If you hit one of these, please open an issue.
 
 ## Production test audit
 
-See the [dbt audit guide](../../website/dbt-audit.md) for reporting tests
+See the [dbt audit guide](https://rbmuller.github.io/scherlok/dbt-audit/) for reporting tests
 that production selectors omit.

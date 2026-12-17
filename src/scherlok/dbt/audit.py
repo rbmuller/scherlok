@@ -4,7 +4,12 @@ import json
 import subprocess
 
 
-def selected_tests(project_dir: str, selectors: list[str]) -> set[str]:
+def selected_tests(
+    project_dir: str,
+    selectors: list[str],
+    profiles_dir: str | None = None,
+    target: str | None = None,
+) -> set[str]:
     """Resolve each production job separately and union its test IDs."""
     selected = set()
     for selector in selectors:
@@ -21,6 +26,10 @@ def selected_tests(project_dir: str, selectors: list[str]) -> set[str]:
             "--output",
             "json",
         ]
+        if profiles_dir is not None:
+            cmd.extend(["--profiles-dir", profiles_dir])
+        if target is not None:
+            cmd.extend(["--target", target])
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         except FileNotFoundError as exc:
@@ -42,10 +51,21 @@ def selected_tests(project_dir: str, selectors: list[str]) -> set[str]:
     return selected
 
 
-def audit_tests(manifest: dict, selected: set[str]) -> dict:
+def audit_tests(manifest: dict, selected: set[str], include_packages: bool = False) -> dict:
     """Report unselected tests and models without a selected direct test."""
     nodes = manifest.get("nodes", {})
-    tests = {key: node for key, node in nodes.items() if node.get("resource_type") == "test"}
+    project = (manifest.get("metadata") or {}).get("project_name")
+    if not include_packages and not project:
+        raise ValueError("Manifest metadata is missing project_name; re-run dbt compile.")
+
+    def in_scope(node):
+        return include_packages or node.get("package_name") == project
+
+    tests = {
+        key: node
+        for key, node in nodes.items()
+        if node.get("resource_type") == "test" and in_scope(node)
+    }
     missing = []
     covered = set()
     for key, node in tests.items():
@@ -83,13 +103,14 @@ def audit_tests(manifest: dict, selected: set[str]) -> dict:
         (
             key
             for key, node in nodes.items()
-            if node.get("resource_type") == "model" and key not in covered
+            if node.get("resource_type") == "model" and in_scope(node) and key not in covered
         ),
         key=lambda key: (key not in exposed, key),
     )
     return {"unselected_tests": missing, "uncovered_models": uncovered}
 
 
-def fails_audit(report: dict) -> bool:
-    """Return whether an error-severity test is absent from production selectors."""
-    return any(test["severity"] == "ERROR" for test in report["unselected_tests"])
+def fails_audit(report: dict, fail_on: str = "error") -> bool:
+    """Return whether an unselected test meets the requested threshold."""
+    tests = report["unselected_tests"]
+    return bool(tests) if fail_on == "warn" else any(test["severity"] == "ERROR" for test in tests)
