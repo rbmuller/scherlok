@@ -98,6 +98,7 @@ from scherlok.runs import (
 )
 from scherlok.service import (
     AGAINST_EXAMPLE,
+    FRESHNESS_PROFILE,
     AgainstScopeError,
     UnknownTablesError,
     VerificationResult,
@@ -290,6 +291,8 @@ CONNECT_EXAMPLES: list[tuple[str, str]] = [
     ("postgres", "postgresql://user:pass@localhost:5432/mydb"),
     ("bigquery", "bigquery://my-gcp-project/my_dataset"),
     ("snowflake", "snowflake://my-account/my_database/PUBLIC"),
+    ("duckdb", "duckdb:///path/to/file.db"),
+    ("motherduck", "duckdb://md:my_db"),
 ]
 
 
@@ -2239,7 +2242,7 @@ def dashboard(
     display_name = project_name or _project_name_from_connection(conn_str)
 
     from scherlok.config import PROFILES_DB
-    with sync_context(cfg.get_store(), PROFILES_DB):
+    with sync_context(cfg.get_store(), PROFILES_DB, upload_on_exit=False):
         store = _open_store(conn_str)
         try:
             html = render_dashboard(
@@ -2372,7 +2375,9 @@ def _table_health(
                 table,
                 current_fresh,
                 stored_fresh,
-                history=store.get_profile_history(table, "freshness", days=FRESHNESS_HISTORY_DAYS),
+                history=store.get_profile_history(
+                    table, FRESHNESS_PROFILE, days=FRESHNESS_HISTORY_DAYS
+                ),
             )
         )
     if any(a["severity"].value == "CRITICAL" for a in anomalies):

@@ -1,7 +1,7 @@
 """Freshness anomaly detection — tables not updated within expected cadence."""
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from scherlok.detector.anomaly_types import FRESHNESS_CRITICAL, FRESHNESS_STALE
@@ -31,9 +31,14 @@ MIN_WEEKLY_SAMPLES = 3
 def _scheduled_age(
     history: Sequence[dict], source: tuple[str, str | None], now: datetime
 ) -> float | None:
-    """Estimate the usual age at this hour of the week from distinct loads."""
-    samples: dict[object, float] = {}
-    weeks: set[tuple[int, int]] = set()
+    """Allow an hour of schedule movement on either side of the current UTC hour."""
+    hours = {
+        ((now + timedelta(hours=offset)).weekday(), (now + timedelta(hours=offset)).hour)
+        for offset in (-1, 0, 1)
+    }
+    center = (now.weekday(), now.hour)
+    samples: dict[tuple[int, int], dict[object, float]] = {hour: {} for hour in hours}
+    weeks: dict[tuple[int, int], set[tuple[int, int]]] = {hour: set() for hour in hours}
     for profile in sorted(history, key=lambda item: str(item.get("_created_at") or "")):
         taken = _as_utc_datetime(profile.get("_created_at"))
         updated = _as_utc_datetime(profile.get(LAST_MODIFIED))
@@ -44,18 +49,21 @@ def _scheduled_age(
             or not isinstance(age, (int, float))
             or age < 0
             or taken >= now
-            or (taken.weekday(), taken.hour) != (now.weekday(), now.hour)
+            or (taken.weekday(), taken.hour) not in hours
             or _source(profile) != source
         ):
             continue
+        hour = (taken.weekday(), taken.hour)
         week = taken.isocalendar()[:2]
-        if week in weeks or updated in samples:
+        if week in weeks[hour] or updated in samples[hour]:
             continue
-        weeks.add(week)
-        samples[updated] = float(age)
-    if len(samples) < MIN_WEEKLY_SAMPLES:
+        weeks[hour].add(week)
+        samples[hour][updated] = float(age)
+    if len(samples[center]) < MIN_WEEKLY_SAMPLES:
         return None
-    return median(samples.values())
+    return max(
+        median(values.values()) for values in samples.values() if len(values) >= MIN_WEEKLY_SAMPLES
+    )
 
 
 def detect_freshness_anomalies(
@@ -90,7 +98,9 @@ def detect_freshness_anomalies(
     expected_hours = max(usual_hours, FRESHNESS_MIN_HOURS)
     ratio = current_hours / expected_hours
     basis = f"; based on {column}" if source == SOURCE_COLUMN else ""
-    if usual_hours < FRESHNESS_MIN_HOURS:
+    if scheduled_age is not None:
+        expectation = f"usual ~{usual_hours:.1f}h at this hour of the week, {ratio:.1f}x overdue"
+    elif usual_hours < FRESHNESS_MIN_HOURS:
         expectation = (
             f"usual age ~{usual_hours:.1f}h; "
             f"{ratio:.1f}x the {FRESHNESS_MIN_HOURS:.1f}h minimum"

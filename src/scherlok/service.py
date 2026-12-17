@@ -27,6 +27,7 @@ from scherlok.connectors.base import (
     _has_submicrosecond_precision,
     _increment_column_type,
 )
+from scherlok.connectors.motherduck import motherduck_path
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT, adaptive_baseline
 from scherlok.detector.anomaly import detect_volume_anomalies
@@ -54,9 +55,7 @@ from scherlok.detector.severity import Severity
 from scherlok.profiler.distribution import profile_distributions
 from scherlok.profiler.freshness import (
     FRESHNESS_COLUMN,
-    FRESHNESS_SOURCE,
     LAST_MODIFIED,
-    SOURCE_COLUMN,
     _as_utc_datetime,
     increment_column,
     is_increment_update_column,
@@ -72,12 +71,12 @@ from scherlok.store.sqlite import (
 )
 
 VOLUME_PROFILE = "volume"
+INCREMENT_FUTURE_TOLERANCE = timedelta(minutes=5)
 SCHEMA_PROFILE = "schema"
 FRESHNESS_PROFILE = "freshness"
 INCREMENT_PROFILE = "increment"
 INCREMENT_WATERMARK_PROFILE_PREFIX = "increment_watermark:"
 MIN_INCREMENT_COLUMN_SAMPLE_ROWS = 20
-INCREMENT_FUTURE_TOLERANCE = timedelta(minutes=5)
 FRACTION_DIGITS_RE = re.compile(r"\.(\d+)")
 
 # Checks `inspect_table` can leave out (#110).
@@ -298,6 +297,7 @@ def inspect_table(
         and not sampled
         and not skip_increments
     ):
+        until = datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE
         data_type = _column_type(columns, increment_col)
         watermark_type = _increment_watermark_profile_type(increment_col)
         stored_watermark_profile = store.get_latest_profile(table, watermark_type)
@@ -306,14 +306,15 @@ def inspect_table(
             table,
             increment_col,
             data_type,
+            until,
         )
         if previous_watermark is None:
             seeded_watermark = _seed_increment_watermark(
                 connector,
                 table,
                 increment_col,
-                current_fresh,
                 data_type,
+                until,
             )
             if seeded_watermark is not None:
                 increment_watermarks[increment_col] = _increment_watermark_profile(
@@ -328,6 +329,7 @@ def inspect_table(
                     columns,
                     freshness_column=increment_col,
                     after=previous_watermark,
+                    until=until,
                 )
                 next_watermark = (
                     _valid_increment_watermark(
@@ -335,6 +337,7 @@ def inspect_table(
                         table,
                         increment_col,
                         data_type,
+                        until,
                     )
                     if isinstance(stats, IncrementStats) and stats.row_count > 0
                     else None
@@ -444,6 +447,7 @@ def _stored_increment_watermark(
     table: str,
     freshness_column: str,
     data_type: object,
+    until: datetime,
 ) -> date | datetime | str | None:
     """Return the saved watermark only for the matching load-time column."""
     if profile is None or profile.get(FRESHNESS_COLUMN) != freshness_column:
@@ -453,6 +457,7 @@ def _stored_increment_watermark(
         table,
         freshness_column,
         data_type,
+        until,
     )
 
 
@@ -460,28 +465,24 @@ def _seed_increment_watermark(
     connector: BaseConnector,
     table: str,
     freshness_column_name: str,
-    current_fresh: dict,
     data_type: object,
+    until: datetime,
 ) -> date | datetime | str | None:
     """Establish a column-specific watermark without depending on metadata freshness."""
-    if not _has_submicrosecond_precision(data_type) and (
-        current_fresh.get(FRESHNESS_SOURCE) == SOURCE_COLUMN
-        and current_fresh.get(FRESHNESS_COLUMN) == freshness_column_name
-    ):
-        latest = current_fresh.get(LAST_MODIFIED)
-    else:
-        try:
-            latest = connector.get_latest_timestamp(table, freshness_column_name, data_type)
-        except Exception as error:
-            logger.warning(
-                "Skipping increment profile for %s.%s after %s: %s",
-                table,
-                freshness_column_name,
-                type(error).__name__,
-                _error_summary(error),
-            )
-            return None
-    return _valid_increment_watermark(latest, table, freshness_column_name, data_type)
+    try:
+        latest = connector.get_latest_increment_timestamp(
+            table, freshness_column_name, data_type, until
+        )
+    except Exception as error:
+        logger.warning(
+            "Skipping increment profile for %s.%s after %s: %s",
+            table,
+            freshness_column_name,
+            type(error).__name__,
+            _error_summary(error),
+        )
+        return None
+    return _valid_increment_watermark(latest, table, freshness_column_name, data_type, until)
 
 
 def _valid_increment_watermark(
@@ -489,13 +490,14 @@ def _valid_increment_watermark(
     table: str,
     column: str,
     data_type: object,
+    until: datetime,
 ) -> date | datetime | str | None:
     """Normalize a cursor and reject invalid or implausibly future timestamps."""
     normalized = _normalize_increment_watermark(value, data_type)
     moment = _as_utc_datetime(value)
     if normalized is None or moment is None:
         return None
-    if moment > datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE:
+    if moment > until:
         logger.warning(
             "Skipping increment profile for %s.%s: watermark is more than five minutes "
             "in the future.",
@@ -512,6 +514,8 @@ def _normalize_increment_watermark(
 ) -> date | datetime | str | None:
     normalized_type = str(data_type or "").strip().lower()
     if normalized_type == "date":
+        if isinstance(value, datetime):
+            return value.date()
         if isinstance(value, date) and not isinstance(value, datetime):
             return value
         if isinstance(value, str):
@@ -939,6 +943,9 @@ def connection_scope(connection_string: str | None) -> str | None:
     """
     if not connection_string or "://" not in connection_string:
         return None
+    # In a MotherDuck URL the colon introduces a database name, not a port.
+    if database := motherduck_path(connection_string):
+        return "duckdb:///" + database
     parts = urlsplit(connection_string)
     if _at_sign_after_host(parts):
         return None

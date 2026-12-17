@@ -9,6 +9,7 @@ reverted. Whatever replaces it must keep these schedules quiet.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
@@ -107,8 +108,7 @@ def test_learned_business_schedule_ignores_nights_and_weekends(weekdays_only):
             alerts = detect_freshness_anomalies(
                 TABLE, reading, previous, history=history[-35 * 24:], now=now
             )
-            if hour >= 28 * 24:
-                assert alerts == [], now
+            assert alerts == [], now
         history.append(reading)
         previous = reading
 
@@ -133,6 +133,30 @@ def test_stalled_hourly_load_alerts_against_the_same_hour_of_week():
         severities.append(alerts[0]["severity"].value if alerts else None)
         previous = current
     assert severities == [None, "WARNING", "WARNING", "CRITICAL"]
+    assert "at this hour of the week" in alerts[0]["message"]
+
+
+def test_business_schedule_shifted_one_hour_does_not_alert():
+    old_loads = _hourly_loads(
+        [day for day in range(35) if day % 7 < 5], BUSINESS_HOURS
+    )
+    new_loads = _hourly_loads(
+        [day for day in range(35, 42) if day % 7 < 5], range(9, 22)
+    )
+    loads = old_loads + new_loads
+    history = []
+    previous = None
+    for hour in range(42 * 24):
+        now = MONDAY + timedelta(hours=hour, minutes=30)
+        index = bisect_right(loads, now)
+        if not index:
+            continue
+        reading = _scheduled_reading(now, loads[index - 1])
+        if previous is not None and hour >= 35 * 24:
+            alerts = detect_freshness_anomalies(TABLE, reading, previous, history=history, now=now)
+            assert alerts == [], now
+        history.append(reading)
+        previous = reading
 
 
 def test_history_from_other_sources_and_repeated_loads_is_not_a_schedule():
@@ -157,6 +181,13 @@ def test_weekday_daily_schedule_detects_first_missed_load():
             last_day -= 1
         load = MONDAY + timedelta(days=last_day, hours=6)
         history.append(_scheduled_reading(at, load))
+    friday_load = MONDAY + timedelta(days=32, hours=6)
+    for day in (33, 34):
+        weekend = MONDAY + timedelta(days=day, hours=8)
+        current = _scheduled_reading(weekend, friday_load)
+        previous = _scheduled_reading(weekend - timedelta(days=1), friday_load)
+        alerts = detect_freshness_anomalies(TABLE, current, previous, history=history, now=weekend)
+        assert alerts == []
     previous = _scheduled_reading(now - timedelta(days=1), now - timedelta(days=1, hours=2))
     current = _scheduled_reading(now, now - timedelta(days=1, hours=2))
     alerts = detect_freshness_anomalies(TABLE, current, previous, history=history, now=now)

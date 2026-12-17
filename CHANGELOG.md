@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Scheduled freshness checks** compare ages with the largest usual age at the same UTC hour of the week or either neighbouring hour, using up to 35 days of freshness profiles per table. Three distinct weekly loads are required, and sparse history keeps the previous-run rule. This avoids false stalls around routine pauses and one-hour schedule shifts. ([#149](https://github.com/rbmuller/scherlok/issues/149))
+
+## [1.6.0] — 2026-12-17
+
 ### Added
+- **MotherDuck connections** — `scherlok connect duckdb://md:my_db` attaches only the named database using `motherduck_token` from the environment. ([#92](https://github.com/rbmuller/scherlok/issues/92))
 - **A window for `scherlok reconcile`** — `--window-column order_date --since 2026-12-15 --until 2026-12-16` compares only the rows in that range, on both tables, so a partitioned or append-only table is not read in full on every run. The column may be a date, a timestamp, a number or text; its type is read from the database's catalog, and the bounds are bound as query parameters, never written into the SQL. `--output json` reports the window, and the MCP `reconcile` tool takes `window_column`, `since` and `until`. ([#165](https://github.com/rbmuller/scherlok/issues/165))
 - **Columns named differently in `scherlok reconcile`** — `--key`, `--sum` and `--window-column` take `source=target` when the two tables name a column differently: `--sum gross=gross_amount`. A name alone is still the same column on both sides. The window's two columns may differ in type, such as a timestamp in the source and a date in the target. Findings and `--output json` name the pair, and the MCP `reconcile` tool takes the same form. A column whose own name holds a `=` can no longer be named. ([#165](https://github.com/rbmuller/scherlok/issues/165))
 - **`scherlok reconcile --rollup`** — for a target that holds one row per key of its source, such as orders built from line items. Its rows are compared with the source's distinct keys, where a plain reconcile always reported `row_count_mismatch`. A key repeated in the target, a missing or extra key and a changed total still fail. Needs `--key`; `--output json` reports `rollup`, and the MCP `reconcile` tool takes `rollup`. ([#165](https://github.com/rbmuller/scherlok/issues/165))
@@ -21,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **New logo** — a lens with a red dot inside, the anomaly found, replaces the watercolor detective at the top of the README, in the docs header and favicon, and in the HTML dashboard. One file, `website/assets/scherlok-icon.svg`, serves the README and the docs, and the dashboard ships an identical copy. The docs take the logo's colours: a near-black header and teal links, in light and dark mode.
 
 ### Fixed
-- **Scheduled freshness checks** compare ages with previous readings from the same hour of the week once three distinct weekly loads are available. This avoids treating routine overnight and weekend pauses as stalls. Sparse history keeps the previous-run rule. ([#149](https://github.com/rbmuller/scherlok/issues/149))
+- **Increment profiles with future-dated rows** — seed and scan cursors now exclude rows more than five minutes ahead, so later valid batches continue to be profiled. Full-table profiles still include those rows. ([#173](https://github.com/rbmuller/scherlok/issues/173))
+- **Read-only dashboard access** — generating a dashboard no longer uploads the downloaded remote profile store over concurrent updates, including when rendering fails. ([#171](https://github.com/rbmuller/scherlok/issues/171))
 - **Learning after `scherlok accept`** — volume, column and increment checks now learn from the accepted reading onward. Older profiles stay in history. With baselines locked, checks use fixed thresholds against the last approval. After accepting a large catch-up load, the next regular increment can trigger one volume warning ([#177](https://github.com/rbmuller/scherlok/issues/177)).
 - **Freshness for tables whose usual age is under an hour** — the check was skipped whenever the stored age was below `FRESHNESS_MIN_HOURS`, so a daily table checked right after its load never alerted on a missed load. The minimum is now a floor for the expected age: such a table alerts at 2h (WARNING) and 4h (CRITICAL), and the message still shows the age that was really stored. ([#174](https://github.com/rbmuller/scherlok/issues/174))
 - **The dashboard logo in an installed Scherlok** — `scherlok dashboard` read its logo from the repository's `assets/` folder, which a `pip install` doesn't have, so the report showed no logo outside a clone. The icon now ships inside the package.
@@ -255,7 +262,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Slack webhook integration
 - 59 unit tests
 
-[Unreleased]: https://github.com/rbmuller/scherlok/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/rbmuller/scherlok/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/rbmuller/scherlok/compare/v1.5.0...v1.6.0
 [0.7.0]: https://github.com/rbmuller/scherlok/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/rbmuller/scherlok/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/rbmuller/scherlok/compare/v0.4.0...v0.5.0
