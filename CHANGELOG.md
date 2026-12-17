@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-17
+
 ### Added
 - **MotherDuck connections** — `scherlok connect duckdb://md:my_db` attaches only the named database using `motherduck_token` from the environment. ([#92](https://github.com/rbmuller/scherlok/issues/92))
 - **A window for `scherlok reconcile`** — `--window-column order_date --since 2026-12-15 --until 2026-12-16` compares only the rows in that range, on both tables, so a partitioned or append-only table is not read in full on every run. The column may be a date, a timestamp, a number or text; its type is read from the database's catalog, and the bounds are bound as query parameters, never written into the SQL. `--output json` reports the window, and the MCP `reconcile` tool takes `window_column`, `since` and `until`. ([#165](https://github.com/rbmuller/scherlok/issues/165))
@@ -257,7 +259,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Slack webhook integration
 - 59 unit tests
 
-[Unreleased]: https://github.com/rbmuller/scherlok/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/rbmuller/scherlok/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/rbmuller/scherlok/compare/v1.5.0...v1.6.0
 [0.7.0]: https://github.com/rbmuller/scherlok/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/rbmuller/scherlok/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/rbmuller/scherlok/compare/v0.4.0...v0.5.0
