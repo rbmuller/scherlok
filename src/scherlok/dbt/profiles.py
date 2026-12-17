@@ -14,6 +14,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from scherlok.connectors.databricks import (
+    CATALOG_PARAM,
+    DATABRICKS_SCHEME,
+    HTTP_PATH_PARAM,
+    SCHEMA_PARAM,
+)
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 
 ENV_VAR_PATTERN = re.compile(
@@ -230,13 +236,13 @@ def _duckdb_connection_string(output: dict, project_dir: Path) -> str:
 def _databricks_connection_string(output: dict) -> str:
     """Resolve a dbt-databricks SQL warehouse target without embedding credentials."""
     host = output.get("host") or output.get("server_hostname")
-    path = output.get("http_path")
-    catalog = output.get("catalog")
-    schema = output.get("schema")
+    path = output.get(HTTP_PATH_PARAM)
+    catalog = output.get(CATALOG_PARAM)
+    schema = output.get(SCHEMA_PARAM)
     if not all((host, path, catalog, schema)):
         raise ProfileResolutionError(
             "Databricks profile needs host, http_path, catalog and schema; "
             "use DATABRICKS_TOKEN for auth."
         )
-    query = urlencode({"http_path": path, "catalog": catalog, "schema": schema})
-    return f"databricks://{host}?{query}"
+    query = urlencode({HTTP_PATH_PARAM: path, CATALOG_PARAM: catalog, SCHEMA_PARAM: schema})
+    return f"{DATABRICKS_SCHEME}://{host}?{query}"

@@ -8,6 +8,7 @@ import pytest
 from scherlok.connectors import get_connector
 from scherlok.connectors.databricks import DatabricksConnector
 from scherlok.dbt.profiles import ProfileResolutionError, _databricks_connection_string
+from scherlok.profiler.freshness import profile_freshness
 from scherlok.service import connection_scope
 
 URL = "databricks://workspace.example?http_path=%2Fsql%2F1&catalog=Sales&schema=Raw"
@@ -54,6 +55,7 @@ def test_sql_connection_uses_environment_token(connector, monkeypatch):
         access_token="secret",
         catalog="Sales",
         schema="Raw",
+        use_inline_params=False,
     )
     connector.close()
     sql.connect.return_value.close.assert_called_once()
@@ -89,8 +91,11 @@ def test_list_and_columns_are_scoped_and_bound(connector, monkeypatch):
 
 
 def test_counts_quote_identifiers(connector, monkeypatch):
+    monkeypatch.setattr(
+        connector, "get_columns", MagicMock(return_value=[{"name": "amount", "type": "DOUBLE"}])
+    )
     query = MagicMock(
-        side_effect=[{"null_count": 1, "distinct_count": 2}, {"mean": 2, "stddev": 1}]
+        return_value={"null_count_0": 1, "distinct_count_0": 2, "mean_0": 2, "stddev_0": 1}
     )
     monkeypatch.setattr(connector, "_fetch_one", query)
     assert connector.get_column_stats("order`s", "amount")["mean"] == 2.0
@@ -99,10 +104,12 @@ def test_counts_quote_identifiers(connector, monkeypatch):
 
 def test_delta_history_precedes_metadata(connector, monkeypatch):
     stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    query = MagicMock(return_value=[{"timestamp": stamp}])
+    query = MagicMock(return_value=[{"operation": "OPTIMIZE", "timestamp": "2026-01-02T00:00:00"},
+                                    {"operation": "WRITE", "timestamp": stamp}])
     monkeypatch.setattr(connector, "_query", query)
     assert connector.get_last_modified("orders") == stamp
     assert "DESCRIBE HISTORY" in query.call_args.args[0]
+    assert "LIMIT 20" in query.call_args.args[0]
     assert query.call_count == 1
 
 
@@ -113,6 +120,51 @@ def test_history_failure_falls_back_to_catalog(connector, monkeypatch):
     monkeypatch.setattr(connector, "_query", query)
     assert connector.get_last_modified("orders") == datetime(2026, 1, 1)
     assert query.call_args.args[1] == ("sales", "raw", "orders")
+
+
+def test_only_maintenance_history_falls_back_to_catalog(connector, monkeypatch):
+    query = MagicMock(side_effect=[
+        [{"operation": "OPTIMIZE", "timestamp": "2026-02-01T00:00:00"}],
+        [{"last_altered": "2026-01-01T00:00:00"}],
+    ])
+    monkeypatch.setattr(connector, "_query", query)
+    assert connector.get_last_modified("orders") == datetime(2026, 1, 1)
+    assert query.call_count == 2
+
+
+def test_freshness_prefers_load_column_to_metadata(connector, monkeypatch):
+    stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    metadata = MagicMock(return_value=datetime(2026, 2, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(connector, "get_last_modified", metadata)
+    monkeypatch.setattr(connector, "get_latest_timestamp", MagicMock(return_value=stamp))
+    result = profile_freshness(connector, "orders", [{"name": "loaded_at", "type": "TIMESTAMP"}])
+    assert result["freshness_source"] == "column"
+    assert result["last_modified"] == stamp.isoformat()
+    metadata.assert_not_called()
+
+
+def test_table_stats_batch_numeric_columns_only(connector, monkeypatch):
+    columns = [{"name": "amount", "type": "DECIMAL(12,2)"}, {"name": "code", "type": "STRING"}]
+    columns.extend({"name": f"c{i}", "type": "STRING"} for i in range(49))
+
+    def fetch(sql):
+        return {
+            **{f"null_count_{i}": 0 for i in range(50)},
+            **{f"distinct_count_{i}": 2 for i in range(50)},
+            "mean_0": 3,
+            "stddev_0": 1,
+        }
+
+    query = MagicMock(side_effect=fetch)
+    monkeypatch.setattr(connector, "_fetch_one", query)
+    stats = connector.get_table_stats("orders", columns)
+    assert query.call_count == 2
+    assert "AVG(`amount`)" in query.call_args_list[0].args[0]
+    assert "AVG(`code`)" not in query.call_args_list[0].args[0]
+    assert "AVG(" not in query.call_args_list[1].args[0]
+    assert stats["amount"]["mean"] == 3.0
+    assert stats["code"]["mean"] is None
+    assert stats["c48"]["distinct_count"] == 2
 
 
 def test_dbt_profile_never_embeds_token():

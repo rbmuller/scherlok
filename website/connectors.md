@@ -8,12 +8,13 @@
 | MySQL | `scherlok[mysql]` | `mysql://user:pass@host:3306/dbname` |
 | DuckDB | `scherlok[duckdb]` | `duckdb:///path/to/file.db` or `duckdb:///:memory:` |
 | MotherDuck | `scherlok[duckdb]` | `duckdb://md:my_db` or `duckdb:///md:my_db` (ASCII letters, digits, underscores and hyphens only). Set `motherduck_token` in the environment. Only the named database is attached. |
+| Databricks | `scherlok[databricks]` | `databricks://workspace.example?http_path=%2Fsql%2F1&catalog=main&schema=analytics`. Set `DATABRICKS_TOKEN` in the environment. |
 
 Every connector profiles through metadata and aggregate queries only (`information_schema`, `COUNT`, `COUNT(DISTINCT)`, `AVG`, `STDDEV`, and `MAX` of a load-time column for freshness). When a recognized load-time column exists, Scherlok also aggregates rows whose value is greater than that column's saved watermark, whether normal freshness comes from metadata or the column. For increment profiles, insertion/load-time columns are preferred; if only `updated_at`, `modified_at` or `dbt_updated_at` is available, findings are capped at WARNING because updates may move existing rows into a later batch. The first run seeds one watermark per load-time column. On later runs, one filtered aggregate query returns the new row count, NULL counts and rates, numeric means, and the maximum load-time value from the same query snapshot; the maximum becomes the next watermark. A run with no newer rows does not create an increment profile or change its watermark. Failed scans log their error and leave the cursor in place. Locked runs and `verify --ignore volume` skip increment scans. Scherlok never copies rows out of your warehouse, and the profile store keeps aggregates and load-time watermarks only: see [What Scherlok stores](getting-started.md#what-scherlok-stores).
 
 [`scherlok reconcile`](reconcile.md) works on every connector with the same aggregate-only queries, and accepts schema-qualified names (`raw.orders`). On BigQuery and Snowflake it scans both tables in full; see [its cost](reconcile.md#cost-on-bigquery-and-snowflake).
 
-Want another warehouse? Databricks is tracked in [#37](https://github.com/rbmuller/scherlok/issues/37); the connector interface is five methods in `src/scherlok/connectors/base.py`.
+Want another warehouse? The connector interface is in `src/scherlok/connectors/base.py`.
 
 ## Freshness
 
@@ -26,6 +27,7 @@ Freshness compares how long ago a table changed with how long ago it had changed
 | PostgreSQL | the load-time column | the latest vacuum or analyze in `pg_stat_user_tables`, which only moves after enough rows change |
 | MySQL | the load-time column | `UPDATE_TIME` in `information_schema.TABLES`, cached for `information_schema_stats_expiry` (a day by default) |
 | DuckDB | the load-time column | nothing: DuckDB keeps no modification time |
+| Databricks | the load-time column | the latest data-writing Delta history operation, or catalog `last_altered` |
 
 The load-time column is `MAX()` of one timestamp or date column, in one query: the first of `updated_at`, `modified_at`, `dbt_updated_at`, `loaded_at`, `_loaded_at`, `_etl_loaded_at`, `synced_at`, `_fivetran_synced`, `_airbyte_extracted_at`, `_sdc_batched_at`, `ingested_at`, `inserted_at` and `created_at` the table has, in any case. No other column is read: the age Scherlok saves gives the column's latest value away, and names such as `expires_at`, `deleted_at` or `last_login_at` say nothing about loads. A timestamp without a time zone is read as UTC; MySQL sessions run in UTC, so `TIMESTAMP` columns arrive in UTC. A column the warehouse can't aggregate, such as a BigQuery table that requires a partition filter, falls back to the metadata.
 

@@ -15,7 +15,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from scherlok.alerter.exitcode import FAIL_ON_CRITICAL, fails_gate, normalize_fail_on
 from scherlok.connectors.base import (
@@ -27,6 +27,7 @@ from scherlok.connectors.base import (
     _has_submicrosecond_precision,
     _increment_column_type,
 )
+from scherlok.connectors.databricks import CATALOG_PARAM, DATABRICKS_SCHEME, SCHEMA_PARAM
 from scherlok.connectors.motherduck import motherduck_path
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT, adaptive_baseline
@@ -958,12 +959,10 @@ def connection_scope(connection_string: str | None) -> str | None:
     if scheme == SCOPE_SCHEME_POSTGRES and segments[1:] == [POSTGRES_DEFAULT_SCHEMA]:
         # `/shop/public` is `/shop`: the same tables keep the same baselines (#68).
         path = f"/{segments[0]}"
-    if scheme == "databricks":
-        from urllib.parse import parse_qs, quote
-
+    if scheme == DATABRICKS_SCHEME:
         query = parse_qs(parts.query)
-        catalog = query.get("catalog", [""])[0]
-        schema = query.get("schema", [""])[0]
+        catalog = query.get(CATALOG_PARAM, [""])[0]
+        schema = query.get(SCHEMA_PARAM, [""])[0]
         if not catalog or not schema:
             return None
         path = f"/{quote(catalog, safe='')}/{quote(schema, safe='')}"
