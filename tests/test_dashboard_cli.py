@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
@@ -10,6 +11,24 @@ import scherlok.config as config
 from scherlok.cli import app
 
 runner = CliRunner()
+
+
+@pytest.mark.parametrize("render_fails", [False, True])
+def test_dashboard_never_uploads_remote_store(tmp_path, monkeypatch, render_fails):
+    monkeypatch.setenv("SCHERLOK_STORE", "s3://bucket/profiles.db")
+    with (
+        patch("scherlok.store.remote.download") as download,
+        patch("scherlok.store.remote.upload") as upload,
+        patch("scherlok.dashboard.render_dashboard", return_value="<html></html>",
+              side_effect=ValueError("render failed") if render_fails else None),
+    ):
+        result = runner.invoke(app, ["dashboard", "--out", str(tmp_path / "report.html")])
+
+    assert result.exit_code == (1 if render_fails else 0), result.output
+    download.assert_called_once()
+    assert download.call_args.args[0] == "s3://bucket/profiles.db"
+    upload.assert_not_called()
+    assert (tmp_path / "report.html").exists() is not render_fails
 
 
 def test_dashboard_help():
