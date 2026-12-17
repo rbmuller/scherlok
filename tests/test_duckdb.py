@@ -331,7 +331,7 @@ def test_motherduck_profiles_without_network(monkeypatch, url):
     connector = get_connector(url)
     try:
         assert connector.connect()
-        assert calls == ["md:my_db"]
+        assert calls == ["md:my_db?attach_mode=single"]
         assert connector.list_tables() == ["orders"]
         assert connector.get_row_count("orders") == 1
         assert connection_scope(url) == "duckdb:///md:my_db"
@@ -349,6 +349,8 @@ def test_motherduck_profiles_without_network(monkeypatch, url):
         "duckdb://md:my_db#secret",
         "duckdb://md:my_db/path",
         "duckdb:///md:",
+        "duckdb://md:invalid.name",
+        "duckdb://md:my_db?attach_mode=all",
     ],
 )
 def test_motherduck_rejects_missing_token_or_invalid_url(monkeypatch, url):
@@ -365,19 +367,29 @@ def test_motherduck_rejects_missing_token_or_invalid_url(monkeypatch, url):
     assert not connector.connect()
     assert "motherduck_token" in connector.last_error
     assert "secret" not in connector.last_error
+    if "invalid.name" in url:
+        assert "ASCII" in connector.last_error
 
 
-def test_motherduck_driver_error_does_not_expose_token(monkeypatch):
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("extension unavailable example-secret", "extension unavailable"),
+        ("permission denied example-secret", "check database file permissions"),
+        ("example-secret", "motherduck_token"),
+    ],
+)
+def test_motherduck_driver_errors_hide_token(monkeypatch, message, expected):
     import duckdb
 
     from scherlok.connectors.duckdb import DuckDBConnector
 
     def fail(path):
-        raise duckdb.Error("driver error containing example-secret")
+        raise duckdb.Error(message)
 
     monkeypatch.setenv("motherduck_token", "example-secret")
     monkeypatch.setattr(duckdb, "connect", fail)
     connector = DuckDBConnector("duckdb://md:my_db")
     assert not connector.connect()
-    assert "motherduck_token" in connector.last_error
+    assert expected in connector.last_error
     assert "example-secret" not in connector.last_error

@@ -39,10 +39,16 @@ _KEY_ROWS = "key_rows"
 _UNMATCHED_KEYS = "unmatched_keys"
 _SUM_ALIAS = "sum_{}"
 _LATEST_ALIAS = "latest"
+COLUMN_TYPE = "column_type"
+# The catalog every dialect here has, and the fields that name one column in it.
+_ANSI_COLUMNS_VIEW = "information_schema.columns"
+_CATALOG_FIELDS = ("table_schema", "table_name", "column_name")
+_PERCENT_PLACEHOLDER = "%s"
 TABLE_STATS_CHUNK_SIZE = 50
 INCREMENT_ROW_COUNT = "increment_row_count"
 INCREMENT_WATERMARK = "increment_watermark"
-INCREMENT_WATERMARK_PARAMETER_NAME = "increment_after"
+# Name of the bound value at a position, for dialects with named parameters.
+PARAMETER_NAME = "p{}"
 INCREMENT_NULL_COUNT_ALIAS = "increment_null_count_{}"
 INCREMENT_MEAN_ALIAS = "increment_mean_{}"
 NUMERIC_TYPE_NAMES = frozenset({
@@ -62,6 +68,19 @@ class RelationNamespace:
 
 
 UNKNOWN_NAMESPACE = RelationNamespace()
+
+
+@dataclass(frozen=True)
+class RowWindow:
+    """The rows of one table to read: ``column`` in ``[since, until)``.
+
+    The bounds are values a driver can bind (date, datetime, number or text),
+    already matched to the column's type. Without ``until`` the window is open.
+    """
+
+    column: str
+    since: Any
+    until: Any = None
 
 
 @dataclass(frozen=True)
@@ -274,15 +293,25 @@ class BaseConnector(ABC):
             return f"CAST({placeholder} AS {precision.group(1)}({precision.group(2)}))"
         return placeholder
 
-    def _parameter_placeholder(self) -> str:
-        """Placeholder for one bound freshness value in this connector's SQL."""
-        return "%s"
+    def _parameter_placeholder(self, index: int = 0) -> str:
+        """Placeholder for the bound value at position ``index`` in this connector's SQL."""
+        return _PERCENT_PLACEHOLDER
 
     def _escape_identifier_percent(self, identifier: str) -> str:
         """Escape percent signs only for drivers that parse percent placeholders."""
-        if self._parameter_placeholder() == "%s":
+        if self._parameter_placeholder() == _PERCENT_PLACEHOLDER:
             return identifier.replace("%", "%%")
         return identifier
+
+    def window_parameter(self, value: Any, data_type: object) -> Any:
+        """``value`` as this connector binds it against a column of ``data_type``.
+
+        A datetime arrives aware, in UTC, and loses its zone for a column that
+        has none, as a load-time watermark does.
+        """
+        if isinstance(value, datetime):
+            return self._increment_watermark_parameter(value, data_type)
+        return value
 
 
     @abstractmethod
@@ -360,33 +389,80 @@ class BaseConnector(ABC):
         """Return ``column`` as a quoted SQL identifier."""
         return self._quote_identifier(column)
 
-    def get_key_stats(self, table: str, key_columns: Sequence[str] = ()) -> dict[str, int | None]:
+    def get_column_type(self, table: str, column: str) -> str | None:
+        """The declared type of ``column`` in ``table``, or None when there is no such column.
+
+        ``table`` may be dot-qualified. The type comes from the catalog, so it
+        is known for a table outside the connection's own schema, which
+        `get_columns` doesn't list, and no row of the table is read.
+        """
+        view, *names = self._column_lookup(table, column)
+        matches = " AND ".join(
+            self._catalog_match(field, self._parameter_placeholder(index))
+            for index, field in enumerate(_CATALOG_FIELDS)
+        )
+        row = self._fetch_one(
+            f"SELECT MAX(data_type) AS {COLUMN_TYPE} FROM {view} WHERE {matches}", tuple(names)
+        )
+        return row[COLUMN_TYPE]
+
+    def _column_lookup(self, table: str, column: str) -> tuple[str, str, str, str]:
+        """The catalog view, then the schema, table and column names to look up in it."""
+        parts = self._table_name_parts(table)
+        schema = parts[-2] if len(parts) > 1 else self._default_schema()
+        return _ANSI_COLUMNS_VIEW, schema, parts[-1], column
+
+    def _default_schema(self) -> str:
+        """The schema an unqualified table name resolves to."""
+        raise NotImplementedError(f"{type(self).__name__} does not support a reconcile window")
+
+    def _catalog_match(self, field: str, placeholder: str) -> str:
+        """The condition matching a catalog ``field`` to a bound name; exact by default."""
+        return f"{field} = {placeholder}"
+
+    def get_key_stats(
+        self,
+        table: str,
+        key_columns: Sequence[str] = (),
+        window: RowWindow | None = None,
+    ) -> dict[str, int | None]:
         """Count the rows of ``table`` and, with ``key_columns``, how its key repeats.
 
         Returns ``row_count``; with key columns also ``null_keys`` (rows with a
         NULL in any key column, which can't match anything), ``distinct_keys``,
         ``duplicate_keys`` (key values on more than one row) and
         ``duplicate_rows`` (rows beyond the first for each key). Without key
-        columns those four are None. One query per call.
+        columns those four are None. With a ``window`` only its rows are
+        counted. One query per call.
         """
-        quoted_table = self._quote_table(table)
+        statement = _Statement(self, window)
+        quoted_table = statement.table(table)
         if not key_columns:
-            row = self._fetch_one(f"SELECT COUNT(*) AS {_TABLE_ROWS} FROM {quoted_table}")
+            row = self._fetch_one(
+                f"SELECT COUNT(*) AS {_TABLE_ROWS} FROM {quoted_table}"
+                f"{_where(statement.window(window))}",
+                statement.parameters,
+            )
             return {ROW_COUNT: int(row[_TABLE_ROWS]), **dict.fromkeys(KEY_STATS[1:])}
 
-        keys = [self._quote_column(column) for column in key_columns]
+        # The window appears twice, so its values are bound in this order.
+        all_rows = _where(statement.window(window))
+        keys = [statement.column(column) for column in key_columns]
         key_list = ", ".join(keys)
-        keys_present = " AND ".join(f"{key} IS NOT NULL" for key in keys)
+        keyed_rows_filter = _where(
+            " AND ".join(f"{key} IS NOT NULL" for key in keys), statement.window(window)
+        )
         row = self._fetch_one(
             f"SELECT r.{_TABLE_ROWS}, g.{DISTINCT_KEYS}, g.{DUPLICATE_KEYS}, g.{_KEYED_ROWS} "
-            f"FROM (SELECT COUNT(*) AS {_TABLE_ROWS} FROM {quoted_table}) AS r "
+            f"FROM (SELECT COUNT(*) AS {_TABLE_ROWS} FROM {quoted_table}{all_rows}) AS r "
             "CROSS JOIN ("
             f"SELECT COUNT(*) AS {DISTINCT_KEYS}, "
             f"COALESCE(SUM(CASE WHEN k.{_KEY_ROWS} > 1 THEN 1 ELSE 0 END), 0) AS {DUPLICATE_KEYS}, "
             f"COALESCE(SUM(k.{_KEY_ROWS}), 0) AS {_KEYED_ROWS} "
-            f"FROM (SELECT COUNT(*) AS {_KEY_ROWS} FROM {quoted_table} "
-            f"WHERE {keys_present} GROUP BY {key_list}) AS k"
-            ") AS g"
+            f"FROM (SELECT COUNT(*) AS {_KEY_ROWS} FROM {quoted_table}"
+            f"{keyed_rows_filter} GROUP BY {key_list}) AS k"
+            ") AS g",
+            statement.parameters,
         )
         row_count = int(row[_TABLE_ROWS])
         distinct_keys = int(row[DISTINCT_KEYS])
@@ -399,41 +475,127 @@ class BaseConnector(ABC):
             DUPLICATE_ROWS: keyed_rows - distinct_keys,
         }
 
-    def get_column_sums(self, table: str, columns: Sequence[str]) -> dict[str, Any]:
+    def get_column_sums(
+        self, table: str, columns: Sequence[str], window: RowWindow | None = None
+    ) -> dict[str, Any]:
         """Return ``{column: SUM(column)}`` for ``table``, in one query.
 
         Values are what the driver returns (int, float or Decimal), or None
-        when a column has no non-NULL value.
+        when a column has no non-NULL value. With a ``window`` only its rows
+        are summed.
         """
         if not columns:
             return {}
+        statement = _Statement(self, window)
         sums = ", ".join(
-            f"SUM({self._quote_column(column)}) AS {_SUM_ALIAS.format(index)}"
+            f"SUM({statement.column(column)}) AS {_SUM_ALIAS.format(index)}"
             for index, column in enumerate(columns)
         )
-        row = self._fetch_one(f"SELECT {sums} FROM {self._quote_table(table)}")
+        row = self._fetch_one(
+            f"SELECT {sums} FROM {statement.table(table)}{_where(statement.window(window))}",
+            statement.parameters,
+        )
         return {column: row[_SUM_ALIAS.format(index)] for index, column in enumerate(columns)}
 
-    def count_unmatched_keys(self, table: str, other_table: str, key_columns: Sequence[str]) -> int:
+    def count_unmatched_keys(
+        self,
+        table: str,
+        other_table: str,
+        key_columns: Sequence[str],
+        window: RowWindow | None = None,
+        other_window: RowWindow | None = None,
+        other_key_columns: Sequence[str] | None = None,
+    ) -> int:
         """Count the distinct keys of ``table`` that ``other_table`` doesn't have.
 
         An anti-join on every key column. Keys with a NULL part are left out,
-        since NULL never equals anything.
+        since NULL never equals anything. ``window`` limits the rows of
+        ``table`` and ``other_window`` those of ``other_table``; both are
+        needed for neither table to be read in full. ``other_key_columns``
+        names the key in ``other_table``, column for column, when it differs.
         """
         if not key_columns:
             raise ValueError("count_unmatched_keys needs at least one key column.")
-        keys = [self._quote_column(column) for column in key_columns]
+        other_columns = key_columns if other_key_columns is None else other_key_columns
+        if len(other_columns) != len(key_columns):
+            raise ValueError("The key has a different number of columns in each table.")
+        statement = _Statement(self, window, other_window)
+        keys = [statement.column(column) for column in key_columns]
+        other_keys = [statement.column(column) for column in other_columns]
         selected = ", ".join(f"s.{key}" for key in keys)
-        keys_present = " AND ".join(f"s.{key} IS NOT NULL" for key in keys)
-        matches = " AND ".join(f"o.{key} = s.{key}" for key in keys)
+        # The outer window comes first in the SQL, so its values are bound first.
+        outer_rows = _all_of(
+            " AND ".join(f"s.{key} IS NOT NULL" for key in keys), statement.window(window, "s.")
+        )
+        inner_rows = _all_of(
+            " AND ".join(
+                f"o.{other_key} = s.{key}" for key, other_key in zip(keys, other_keys, strict=True)
+            ),
+            statement.window(other_window, "o."),
+        )
         row = self._fetch_one(
             f"SELECT COUNT(*) AS {_UNMATCHED_KEYS} FROM ("
-            f"SELECT DISTINCT {selected} FROM {self._quote_table(table)} AS s "
-            f"WHERE {keys_present} AND NOT EXISTS "
-            f"(SELECT 1 FROM {self._quote_table(other_table)} AS o WHERE {matches})"
-            ") AS u"
+            f"SELECT DISTINCT {selected} FROM {statement.table(table)} AS s "
+            f"WHERE {outer_rows} AND NOT EXISTS "
+            f"(SELECT 1 FROM {statement.table(other_table)} AS o WHERE {inner_rows})"
+            ") AS u",
+            statement.parameters,
         )
         return int(row[_UNMATCHED_KEYS])
+
+
+class _Statement:
+    """The names and bound values of one reconcile query.
+
+    Values are collected in the order their placeholders are written, which is
+    the order a positional driver binds them in. A driver that binds with
+    ``%s`` also reads every other ``%`` in the SQL, so names are escaped
+    whenever the query binds a value.
+    """
+
+    def __init__(self, connector: BaseConnector, *windows: RowWindow | None) -> None:
+        self._connector = connector
+        self._binds = any(window is not None for window in windows)
+        self._values: list[Any] = []
+
+    def table(self, table: str) -> str:
+        return self._name(self._connector._quote_table(table))
+
+    def column(self, column: str) -> str:
+        return self._name(self._connector._quote_column(column))
+
+    def window(self, window: RowWindow | None, qualifier: str = "") -> str:
+        """The condition keeping the rows of ``window``; empty without one."""
+        if window is None:
+            return ""
+        column = f"{qualifier}{self.column(window.column)}"
+        condition = f"{column} >= {self._bind(window.since)}"
+        if window.until is not None:
+            condition += f" AND {column} < {self._bind(window.until)}"
+        return condition
+
+    @property
+    def parameters(self) -> tuple[Any, ...] | None:
+        """The bound values in placeholder order, or None when the query binds nothing."""
+        return tuple(self._values) if self._values else None
+
+    def _name(self, quoted: str) -> str:
+        return self._connector._escape_identifier_percent(quoted) if self._binds else quoted
+
+    def _bind(self, value: Any) -> str:
+        self._values.append(value)
+        return self._connector._parameter_placeholder(len(self._values) - 1)
+
+
+def _all_of(*conditions: str) -> str:
+    """The non-empty ``conditions`` joined with AND."""
+    return " AND ".join(condition for condition in conditions if condition)
+
+
+def _where(*conditions: str) -> str:
+    """A WHERE clause for the non-empty ``conditions``, or nothing without any."""
+    combined = _all_of(*conditions)
+    return f" WHERE {combined}" if combined else ""
 
 
 def _has_time_zone(data_type: str) -> bool:

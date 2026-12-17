@@ -106,3 +106,122 @@ def test_nothing_is_saved(server, isolated_scherlok_dir):
     server.reconcile("orders", "orders_fanned", key_columns=["order_id"])
 
     assert not isolated_scherlok_dir.exists()
+
+
+# ----- the window (#165) ---------------------------------------------------------
+
+DAY_ROWS = 10
+
+
+@pytest.fixture()
+def dated(duck_connector):
+    """`orders` and its copy get a `day`, ten rows each; the copy loses one day's rows."""
+    execute = duck_connector._conn.execute
+    for table in ("orders", "orders_copy"):
+        execute(f"ALTER TABLE {table} ADD COLUMN day DATE")
+        execute(
+            f"UPDATE {table} SET day = DATE '2026-12-10' + CAST("
+            f"(CAST(replace(order_id, '{SENTINEL}-', '') AS INTEGER) - 1) // {DAY_ROWS} AS INTEGER)"
+        )
+    execute("DELETE FROM orders_copy WHERE day = DATE '2026-12-12'")
+    return duck_connector
+
+
+def test_a_window_limits_the_reconcile_to_its_rows(server, dated):
+    clean = server.reconcile(
+        "orders", "orders_copy", key_columns=["order_id"], sum_columns=["amount"],
+        window_column="day", since="2026-12-11", until="2026-12-12",
+    )
+    broken = server.reconcile(
+        "orders", "orders_copy", key_columns=["order_id"],
+        window_column="day", since="2026-12-12", until="2026-12-13",
+    )
+
+    assert clean["passed"] is True
+    assert clean["source"]["row_count"] == clean["target"]["row_count"] == DAY_ROWS
+    assert clean["window"] == {
+        "source_column": "day", "target_column": "day",
+        "since": "2026-12-11", "until": "2026-12-12",
+    }
+    assert broken["passed"] is False and broken["missing_keys"] == DAY_ROWS
+    assert SENTINEL not in json.dumps(broken)
+
+
+def test_a_window_column_must_be_in_both_tables(server, dated):
+    dated._conn.execute("ALTER TABLE orders_copy DROP COLUMN day")
+
+    with pytest.raises(ValueError, match=r"Columns not found in orders_copy: \['day'\]"):
+        server.reconcile("orders", "orders_copy", window_column="day", since="2026-12-11")
+
+
+def test_window_arguments_are_checked_before_connecting(server, monkeypatch):
+    monkeypatch.setattr(server, "_connect", lambda: pytest.fail("must not connect"))
+
+    with pytest.raises(ValueError, match="needs its column"):
+        server.reconcile("orders", "orders_copy", since="2026-12-11")
+    with pytest.raises(ValueError, match="needs a since value"):
+        server.reconcile("orders", "orders_copy", window_column="day")
+
+
+def test_a_window_bound_that_is_not_a_date_is_refused(server, dated):
+    with pytest.raises(ValueError, match="Invalid since value"):
+        server.reconcile(
+            "orders", "orders_copy", window_column="day", since="2026-12-11' OR '1'='1"
+        )
+
+
+# ----- rollup (#165) -------------------------------------------------------------------
+
+def test_rollup_reconciles_an_aggregate(server, duck_connector):
+    duck_connector._conn.execute(
+        "CREATE TABLE order_lines AS SELECT order_id, amount / 2 AS amount FROM orders "
+        "UNION ALL SELECT order_id, amount / 2 FROM orders"
+    )
+
+    same_grain = server.reconcile("order_lines", "orders", key_columns=["order_id"])
+    rollup = server.reconcile(
+        "order_lines", "orders", key_columns=["order_id"], sum_columns=["amount"], rollup=True
+    )
+
+    assert same_grain["passed"] is False
+    assert [a["type"] for a in same_grain["anomalies"]] == [ROW_COUNT_MISMATCH]
+    assert rollup["passed"] is True and rollup["rollup"] is True
+
+
+def test_rollup_needs_a_key_before_connecting(server, monkeypatch):
+    monkeypatch.setattr(server, "_connect", lambda: pytest.fail("must not connect"))
+
+    with pytest.raises(ValueError, match="A rollup needs a key"):
+        server.reconcile("orders", "orders_copy", sum_columns=["amount"], rollup=True)
+
+
+# ----- columns named differently on each side (#165) -----------------------------------
+
+@pytest.fixture()
+def renamed(duck_connector):
+    """`payments`: the rows of `orders` under other column names."""
+    duck_connector._conn.execute(
+        "CREATE TABLE payments AS SELECT order_id AS payment_id, amount AS gross FROM orders"
+    )
+    return duck_connector
+
+
+def test_columns_named_differently_reconcile(server, renamed):
+    out = server.reconcile(
+        "orders", "payments", key_columns=["order_id=payment_id"], sum_columns=["amount=gross"]
+    )
+
+    assert out["passed"] is True
+    assert out["key"] == ["order_id=payment_id"] and out["sum"] == ["amount=gross"]
+    assert out["source"]["sums"] == out["target"]["sums"]
+
+
+def test_each_side_of_a_pair_must_exist_in_its_own_table(server, renamed):
+    with pytest.raises(ValueError, match=r"Columns not found in payments: \['order_id'\]"):
+        server.reconcile("orders", "payments", key_columns=["order_id"])
+    with pytest.raises(ValueError, match=r"Columns not found in orders: \['total'\]"):
+        server.reconcile("orders", "payments", sum_columns=["total=gross"])
+    with pytest.raises(ValueError, match=r"Columns not found in payments: \['day'\]"):
+        server.reconcile(
+            "orders", "payments", window_column="order_id=day", since="2026-12-11"
+        )

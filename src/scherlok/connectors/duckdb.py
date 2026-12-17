@@ -1,7 +1,6 @@
 """DuckDB connector using duckdb."""
 
 import os
-import re
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
@@ -29,6 +28,9 @@ from scherlok.connectors.base import (
     RelationNamespace,
     quote_ansi_identifier,
 )
+from scherlok.connectors.motherduck import MD_PREFIX, motherduck_path
+
+TOKEN_ENV = "motherduck_token"
 
 # The only schema `list_tables` reads.
 MAIN_SCHEMA = "main"
@@ -57,7 +59,7 @@ NUMERIC_DATA_TYPES = {
 class DuckDBConnector(BaseConnector):
     """Connector for local DuckDB and MotherDuck databases."""
 
-    INCREMENT_PARAMETER_PLACEHOLDER = "?"
+    PARAMETER_PLACEHOLDER = "?"
 
     def __init__(self, connection_string: str) -> None:
         super().__init__(connection_string)
@@ -67,19 +69,26 @@ class DuckDBConnector(BaseConnector):
         """Validate and establish connection to DuckDB."""
         try:
             path = self._database_path()
-            if path.startswith("md:") and not os.getenv("motherduck_token", "").strip():
-                self._last_error = "Set motherduck_token in the environment."
-                return False
-            self._conn = duckdb.connect(path)
-            return True
         except ValueError as exc:
             self._last_error = str(exc)
             return False
-        except duckdb.Error as exc:
-            if path.startswith("md:"):
-                self._last_error = "Check motherduck_token and MotherDuck access."
+
+        token = ""
+        if path.startswith(MD_PREFIX):
+            token = os.getenv(TOKEN_ENV, "").strip()
+            if not token:
+                self._last_error = f"Set {TOKEN_ENV} in the environment."
                 return False
-            self._last_error = self._classify_error(str(exc))
+            # Only expose the selected database to information_schema.
+            path += "?attach_mode=single"
+        try:
+            self._conn = duckdb.connect(path)
+            return True
+        except duckdb.Error as exc:
+            message = str(exc)
+            if token:
+                message = message.replace(token, "").strip() or f"Check {TOKEN_ENV} and access."
+            self._last_error = self._classify_error(message)
             return False
 
     def close(self) -> None:
@@ -92,15 +101,16 @@ class DuckDBConnector(BaseConnector):
         """Return the DuckDB database path from a duckdb:// connection string."""
         parsed = urlparse(self.connection_string)
         if parsed.scheme == "duckdb" and (
-            parsed.netloc.lower().startswith("md:") or parsed.path.lower().startswith("/md:")
+            parsed.netloc.lower().startswith(MD_PREFIX)
+            or parsed.path.lower().startswith("/" + MD_PREFIX)
         ):
-            # Allow only a database name. Never forward URL credentials to DuckDB.
-            match = re.fullmatch(r"duckdb:///?md:([A-Za-z0-9_-]+)", self.connection_string, re.I)
-            if not match:
+            path = motherduck_path(self.connection_string)
+            if not path:
                 raise ValueError(
-                    "Use duckdb://md:database and set motherduck_token in the environment."
+                    "MotherDuck names allow only ASCII letters, digits, underscores and hyphens. "
+                    f"Set {TOKEN_ENV} in the environment only."
                 )
-            return "md:" + match[1]
+            return path
         if parsed.netloc == ":memory:" or parsed.path == "/:memory:":
             return ":memory:"
         if parsed.scheme == "duckdb" and parsed.netloc:
@@ -288,8 +298,15 @@ class DuckDBConnector(BaseConnector):
 
         return result
 
-    def _parameter_placeholder(self) -> str:
-        return self.INCREMENT_PARAMETER_PLACEHOLDER
+    def _parameter_placeholder(self, index: int = 0) -> str:
+        return self.PARAMETER_PLACEHOLDER
+
+    def _default_schema(self) -> str:
+        return MAIN_SCHEMA
+
+    def _catalog_match(self, field: str, placeholder: str) -> str:
+        """DuckDB resolves names without regard to case, so the catalog lookup does too."""
+        return f"LOWER({field}) = LOWER({placeholder})"
 
     def _watermark_placeholder(self, data_type: object) -> str:
         if str(data_type or "").strip().upper() == "TIMESTAMP_NS":

@@ -73,6 +73,8 @@ def test_connect_no_args_examples_use_canonical_formats():
     from scherlok.cli import CONNECT_EXAMPLES
 
     examples = dict(CONNECT_EXAMPLES)
+    assert examples["duckdb"] == "duckdb:///path/to/file.db"
+    assert examples["motherduck"] == "duckdb://md:my_db"
     bq = examples["bigquery"]
     sf = examples["snowflake"]
 

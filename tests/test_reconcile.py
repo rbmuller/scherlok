@@ -53,7 +53,8 @@ AMOUNT_TOTAL = 625625
 FAN_OUT_CUSTOMER = 3
 ORDERS_PER_CUSTOMER = ROWS // 10
 JSON_KEYS = {
-    "passed", "source", "target", "key", "sum", "tolerance", "missing_keys", "extra_keys",
+    "passed", "source", "target", "key", "sum", "tolerance", "rollup", "window",
+    "missing_keys", "extra_keys",
     "anomaly_count", "critical", "warning", "info", "anomalies",
 }
 SIDE_KEYS = {
