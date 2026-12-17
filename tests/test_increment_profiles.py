@@ -42,6 +42,41 @@ requires_duckdb = pytest.mark.skipif(
 )
 
 
+@requires_duckdb
+@pytest.mark.parametrize("column_type", ["TIMESTAMP", "DATE"])
+@pytest.mark.parametrize("future_before_seed", [True, False])
+def test_future_rows_do_not_block_increment_profiles(tmp_path, column_type, future_before_seed):
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:")
+    assert connector.connect()
+    connector._conn.execute(f"CREATE TABLE events (loaded_at {column_type}, reading DOUBLE)")
+    today = datetime.now(timezone.utc).date()
+    initial = today - timedelta(days=3)
+    first = today - timedelta(days=2)
+    second = today - timedelta(days=1)
+    future = today + timedelta(days=365)
+    connector._conn.execute("INSERT INTO events VALUES (?, 1)", [initial])
+    if future_before_seed:
+        connector._conn.execute("INSERT INTO events VALUES (?, 99)", [future])
+    store = ProfileStore(tmp_path / "profiles.db")
+    profile_and_detect(connector, store, "events")
+    cursor_type = f"{INCREMENT_WATERMARK_PROFILE_PREFIX}loaded_at"
+    assert store.get_latest_profile("events", cursor_type) is not None
+    if not future_before_seed:
+        connector._conn.execute("INSERT INTO events VALUES (?, 99)", [future])
+    for loaded_at, reading in [(first, 2), (second, 3)]:
+        connector._conn.execute("INSERT INTO events VALUES (?, ?)", [loaded_at, reading])
+        profile_and_detect(connector, store, "events")
+        increment = store.get_latest_profile("events", "increment")
+        assert increment["row_count"] == 1
+        assert increment["columns"]["reading"]["mean"] == reading
+        cursor = store.get_latest_profile("events", cursor_type)[LAST_MODIFIED]
+        assert str(cursor)[:10] == loaded_at.isoformat()
+    assert store.get_latest_profile("events", "volume")["row_count"] == 4
+    connector.close()
+
+
 def test_increment_column_prefers_insert_time_over_update_time():
     assert increment_column(
         [
@@ -56,9 +91,10 @@ def test_increment_watermark_rejects_future_values_and_keeps_native_precision():
     nanosecond_value = "2026-12-10 12:00:00.123456789 +00:00"
     nanosecond_future = future.strftime("%Y-%m-%d %H:%M:%S.%f") + "789 +00:00"
 
-    assert _valid_increment_watermark(future, "orders", "loaded_at", "timestamp") is None
+    until = future - timedelta(minutes=1)
+    assert _valid_increment_watermark(future, "orders", "loaded_at", "timestamp", until) is None
     assert (
-        _valid_increment_watermark(nanosecond_future, "orders", "loaded_at", "TIMESTAMP_NS")
+        _valid_increment_watermark(nanosecond_future, "orders", "loaded_at", "TIMESTAMP_NS", until)
         is None
     )
     assert _normalize_increment_watermark("2026-12-10", "date") == date(2026, 12, 10)
@@ -74,9 +110,13 @@ def test_zoned_nanosecond_watermark_keeps_precision_and_accepts_legacy_spacing(o
     cursor = f"2026-12-10 12:00:00.123456789{offset}"
     legacy_cursor = f"2026-12-10 12:00:00.123456789 {offset}"
 
-    assert _valid_increment_watermark(cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)") == cursor
+    until = datetime(2099, 1, 1, tzinfo=timezone.utc)
     assert (
-        _valid_increment_watermark(legacy_cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)")
+        _valid_increment_watermark(cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)", until)
+        == cursor
+    )
+    assert (
+        _valid_increment_watermark(legacy_cursor, "orders", "loaded_at", "TIMESTAMP_TZ(9)", until)
         == legacy_cursor
     )
 
