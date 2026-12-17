@@ -396,7 +396,7 @@ def test_motherduck_driver_errors_hide_token(monkeypatch, message, expected):
     assert "example-secret" not in connector.last_error
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows file URLs are fixed separately in #172")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file URLs tracked in #172")
 def test_file_schemas_are_profiled_separately(tmp_path):
     from urllib.parse import quote
 
