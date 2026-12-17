@@ -64,7 +64,7 @@ from scherlok.demo import DUCKDB_MISSING_HINT, duckdb_available, run_demo
 from scherlok.demo.seed import ALL_SCENARIOS, SCENARIO_ALL, SCENARIO_CHOICES
 from scherlok.detector.anomaly import detect_volume_anomalies
 from scherlok.detector.fields import anomaly_details
-from scherlok.detector.freshness import detect_freshness_anomalies
+from scherlok.detector.freshness import FRESHNESS_HISTORY_DAYS, detect_freshness_anomalies
 from scherlok.detector.schema_drift import detect_schema_drift
 from scherlok.detector.severity import Severity
 from scherlok.explainer import (
@@ -98,6 +98,7 @@ from scherlok.runs import (
 )
 from scherlok.service import (
     AGAINST_EXAMPLE,
+    FRESHNESS_PROFILE,
     AgainstScopeError,
     UnknownTablesError,
     VerificationResult,
@@ -2370,7 +2371,14 @@ def _table_health(
     anomalies.extend(detect_schema_drift(table, current_sch, sch))
     if stored_fresh:
         anomalies.extend(
-            detect_freshness_anomalies(table, current_fresh, stored_fresh)
+            detect_freshness_anomalies(
+                table,
+                current_fresh,
+                stored_fresh,
+                history=store.get_profile_history(
+                    table, FRESHNESS_PROFILE, days=FRESHNESS_HISTORY_DAYS
+                ),
+            )
         )
     if any(a["severity"].value == "CRITICAL" for a in anomalies):
         return "critical"
