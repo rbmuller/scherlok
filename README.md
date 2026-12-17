@@ -418,6 +418,8 @@ scherlok connect mysql://user:pass@host:3306/dbname
 # DuckDB
 pip install scherlok[duckdb]
 scherlok connect duckdb:///path/to/file.db
+# MotherDuck: set motherduck_token in the environment first
+scherlok connect duckdb://md:my_db
 ```
 
 The connection string names the dataset or schema, and every table in it is monitored. To monitor only some, name them when you connect: `scherlok connect bigquery://project-id/dataset-name --table orders --table customers`. 📖 [Choosing the tables →](https://rbmuller.github.io/scherlok/getting-started/#choosing-the-tables)

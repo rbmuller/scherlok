@@ -290,6 +290,8 @@ CONNECT_EXAMPLES: list[tuple[str, str]] = [
     ("postgres", "postgresql://user:pass@localhost:5432/mydb"),
     ("bigquery", "bigquery://my-gcp-project/my_dataset"),
     ("snowflake", "snowflake://my-account/my_database/PUBLIC"),
+    ("duckdb", "duckdb:///path/to/file.db"),
+    ("motherduck", "duckdb://md:my_db"),
 ]
 
 

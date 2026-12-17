@@ -1,5 +1,6 @@
 """DuckDB connector using duckdb."""
 
+import os
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
@@ -27,6 +28,9 @@ from scherlok.connectors.base import (
     RelationNamespace,
     quote_ansi_identifier,
 )
+from scherlok.connectors.motherduck import MD_PREFIX, motherduck_path
+
+TOKEN_ENV = "motherduck_token"
 
 # The only schema `list_tables` reads.
 MAIN_SCHEMA = "main"
@@ -53,7 +57,7 @@ NUMERIC_DATA_TYPES = {
 
 
 class DuckDBConnector(BaseConnector):
-    """Connector for local DuckDB databases."""
+    """Connector for local DuckDB and MotherDuck databases."""
 
     PARAMETER_PLACEHOLDER = "?"
 
@@ -64,10 +68,27 @@ class DuckDBConnector(BaseConnector):
     def connect(self) -> bool:
         """Validate and establish connection to DuckDB."""
         try:
-            self._conn = duckdb.connect(self._database_path())
+            path = self._database_path()
+        except ValueError as exc:
+            self._last_error = str(exc)
+            return False
+
+        token = ""
+        if path.startswith(MD_PREFIX):
+            token = os.getenv(TOKEN_ENV, "").strip()
+            if not token:
+                self._last_error = f"Set {TOKEN_ENV} in the environment."
+                return False
+            # Only expose the selected database to information_schema.
+            path += "?attach_mode=single"
+        try:
+            self._conn = duckdb.connect(path)
             return True
         except duckdb.Error as exc:
-            self._last_error = self._classify_error(str(exc))
+            message = str(exc)
+            if token:
+                message = message.replace(token, "").strip() or f"Check {TOKEN_ENV} and access."
+            self._last_error = self._classify_error(message)
             return False
 
     def close(self) -> None:
@@ -79,11 +100,22 @@ class DuckDBConnector(BaseConnector):
     def _database_path(self) -> str:
         """Return the DuckDB database path from a duckdb:// connection string."""
         parsed = urlparse(self.connection_string)
+        if parsed.scheme == "duckdb" and (
+            parsed.netloc.lower().startswith(MD_PREFIX)
+            or parsed.path.lower().startswith("/" + MD_PREFIX)
+        ):
+            path = motherduck_path(self.connection_string)
+            if not path:
+                raise ValueError(
+                    "MotherDuck names allow only ASCII letters, digits, underscores and hyphens. "
+                    f"Set {TOKEN_ENV} in the environment only."
+                )
+            return path
         if parsed.netloc == ":memory:" or parsed.path == "/:memory:":
             return ":memory:"
         if parsed.scheme == "duckdb" and parsed.netloc:
             raise ValueError(
-                f"Invalid duckdb URL: {self.connection_string!r}. "
+                "Invalid duckdb URL. "
                 "Use 'duckdb:///path/to/file.db' or 'duckdb:///:memory:'."
             )
         return unquote(parsed.path)
