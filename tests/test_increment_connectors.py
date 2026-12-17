@@ -1,6 +1,6 @@
 """Mocked SQL coverage for connector-specific increment query execution."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -64,6 +64,7 @@ def test_inherited_increment_query_binds_watermark_and_only_averages_numeric(
         ],
         freshness_column="updated_at",
         after=watermark,
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert isinstance(stats, IncrementStats)
@@ -79,7 +80,7 @@ def test_inherited_increment_query_binds_watermark_and_only_averages_numeric(
     assert f"MAX({expected_freshness}) AS increment_watermark" in captured["sql"]
     assert f"AVG({expected_amount})" in captured["sql"]
     assert f"AVG({expected_note})" not in captured["sql"]
-    assert captured["parameters"] == (watermark.replace(tzinfo=None),)
+    assert captured["parameters"] == (watermark.replace(tzinfo=None), datetime(2026, 12, 12))
 
 
 def test_mysql_increment_query_uses_bound_watermark_and_backticks():
@@ -107,13 +108,14 @@ def test_mysql_increment_query_uses_bound_watermark_and_backticks():
         ],
         freshness_column="updated_at",
         after=watermark,
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert pymysql is not None
     assert isinstance(stats, IncrementStats)
     assert "FROM `orders`" in captured["sql"]
     assert "WHERE `updated_at` > %s" in captured["sql"]
-    assert captured["parameters"] == (watermark.replace(tzinfo=None),)
+    assert captured["parameters"] == (watermark.replace(tzinfo=None), datetime(2026, 12, 12))
 
 
 @pytest.mark.parametrize(
@@ -152,6 +154,7 @@ def test_bigquery_increment_query_binds_matching_freshness_type(
         ],
         freshness_column="updated_at",
         after=watermark,
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert isinstance(stats, IncrementStats)
@@ -159,7 +162,11 @@ def test_bigquery_increment_query_binds_matching_freshness_type(
     assert "FROM `project`.`dataset`.`orders`" in captured["sql"]
     assert "WHERE `updated_at` > @p0" in captured["sql"]
     assert "MAX(`updated_at`) AS increment_watermark" in captured["sql"]
-    assert captured["query_parameters"] == [("p0", expected_type, expected_value)]
+    assert captured["query_parameters"] == [
+        ("p0", expected_type, expected_value),
+        ("p1", expected_type, expected_value + timedelta(days=2)),
+    ]
+    assert "AND `updated_at` <= @p1" in captured["sql"]
 
 
 @pytest.mark.parametrize(
@@ -247,6 +254,7 @@ def test_duckdb_increment_comparison_preserves_utc_for_freshness_types(
         connector.get_columns("events"),
         freshness_column="updated_at",
         after=watermark,
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert duckdb is not None
@@ -257,7 +265,8 @@ def test_duckdb_increment_comparison_preserves_utc_for_freshness_types(
         datetime(2026, 12, 11) if data_type in {"TIMESTAMPTZ", "DATE"} else later
     )
     assert stats.watermark == expected_watermark
-    assert calls == [(expected_parameter,)]
+    assert len(calls) == 1
+    assert calls[0] == (expected_parameter, expected_parameter + timedelta(days=2))
 
 
 @pytest.mark.parametrize(
@@ -317,12 +326,13 @@ def test_increment_query_escapes_percent_in_quoted_identifiers():
         ],
         freshness_column="loaded_%",
         after=watermark,
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert '"public"."events%%"' in captured["sql"]
     assert '"loaded_%%" > %s' in captured["sql"]
     assert 'COUNT("growth_%%")' in captured["sql"]
-    assert captured["parameters"] == (watermark.replace(tzinfo=None),)
+    assert captured["parameters"] == (watermark.replace(tzinfo=None), datetime(2026, 12, 12))
 
 
 def test_snowflake_increment_query_keeps_timestamp_nine_precision():
@@ -344,6 +354,7 @@ def test_snowflake_increment_query_keeps_timestamp_nine_precision():
         [{"name": "loaded_at", "type": "TIMESTAMP_NTZ", "datetime_precision": 9}],
         freshness_column="loaded_at",
         after=watermark,
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert (
@@ -351,7 +362,8 @@ def test_snowflake_increment_query_keeps_timestamp_nine_precision():
         in captured["sql"]
     )
     assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_NTZ(9))' in captured["sql"]
-    assert captured["parameters"] == (watermark,)
+    assert captured["parameters"] == (watermark, datetime(2026, 12, 12))
+    assert '"LOADED_AT" <= CAST(%s AS TIMESTAMP_NTZ(9))' in captured["sql"]
     assert stats.watermark == "2026-12-10 12:00:00.123456790"
 
 
@@ -373,6 +385,7 @@ def test_snowflake_increment_query_formats_timezone_watermark_explicitly():
         [{"name": "loaded_at", "type": "TIMESTAMP_TZ", "datetime_precision": 9}],
         freshness_column="loaded_at",
         after="2026-12-10 12:00:00.123456789+00:00",
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert (
@@ -380,6 +393,10 @@ def test_snowflake_increment_query_formats_timezone_watermark_explicitly():
         "AS increment_watermark"
     ) in captured["sql"]
     assert '"LOADED_AT" > CAST(%s AS TIMESTAMP_TZ(9))' in captured["sql"]
+    assert captured["parameters"] == (
+        "2026-12-10 12:00:00.123456789+00:00",
+        datetime(2026, 12, 12, tzinfo=timezone.utc),
+    )
 
 
 def test_bigquery_binds_each_parameter_by_position_with_its_type():
@@ -440,6 +457,7 @@ def test_duckdb_increment_watermark_preserves_nanoseconds():
         columns,
         freshness_column="loaded_at",
         after="2026-12-10 12:00:00.123456789",
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert duckdb is not None
@@ -465,6 +483,7 @@ def test_duckdb_increment_query_preserves_percent_identifiers():
         columns,
         freshness_column="loaded_%",
         after=date(2026, 12, 10),
+        until=datetime(2026, 12, 12, tzinfo=timezone.utc),
     )
 
     assert stats.row_count == 1

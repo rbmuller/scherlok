@@ -186,6 +186,7 @@ class BaseConnector(ABC):
         *,
         freshness_column: str | None = None,
         after: date | datetime | str | None = None,
+        until: datetime | None = None,
     ) -> dict[str, dict] | IncrementStats:
         """Return aggregate statistics for every named column in ``table``.
 
@@ -194,10 +195,10 @@ class BaseConnector(ABC):
         chunk of columns. With both ``freshness_column`` and ``after``, return
         one aggregate profile of rows strictly newer than ``after``.
         """
-        if freshness_column is not None or after is not None:
-            if freshness_column is None or after is None:
-                raise ValueError("freshness_column and after must be provided together")
-            return self._get_increment_stats(table, columns, freshness_column, after)
+        if freshness_column is not None or after is not None or until is not None:
+            if freshness_column is None or after is None or until is None:
+                raise ValueError("freshness_column, after and until must be provided together")
+            return self._get_increment_stats(table, columns, freshness_column, after, until)
         return {column["name"]: self.get_column_stats(table, column["name"]) for column in columns}
 
     def _get_increment_stats(
@@ -206,6 +207,7 @@ class BaseConnector(ABC):
         columns: Sequence[dict],
         freshness_column: str,
         after: date | datetime | str,
+        until: datetime,
     ) -> IncrementStats:
         """Profile new rows in one query without returning values from rows."""
         quoted_freshness_column = self._quote_column(freshness_column)
@@ -234,14 +236,21 @@ class BaseConnector(ABC):
             aliases.append((name, null_alias, mean_alias))
 
         placeholder = self._watermark_placeholder(increment_type)
+        upper_placeholder = self._watermark_placeholder(increment_type, index=1)
         quoted_table = self._escape_identifier_percent(self._quote_listed_table(table))
         sql = (
             f"SELECT {', '.join(aggregates)} FROM {quoted_table} "
-            f"WHERE {quoted_freshness_column} > {placeholder}"
+            f"WHERE {quoted_freshness_column} > {placeholder} "
+            f"AND {quoted_freshness_column} <= {upper_placeholder}"
         )
         row = self._fetch_one(
             sql,
-            (self._increment_watermark_parameter(after, freshness_type),),
+            (
+                self._increment_watermark_parameter(after, freshness_type),
+                self._increment_watermark_parameter(
+                    until, freshness_type
+                ),
+            ),
         )
         row_count = int(row.get(INCREMENT_ROW_COUNT) or 0)
         stats: dict[str, dict[str, int | float | None]] = {}
@@ -279,9 +288,9 @@ class BaseConnector(ABC):
             return f"CAST({expression} AS VARCHAR)"
         return self._latest_value(quoted_column)
 
-    def _watermark_placeholder(self, data_type: object) -> str:
+    def _watermark_placeholder(self, data_type: object, *, index: int = 0) -> str:
         """Return a comparison placeholder compatible with the native column type."""
-        placeholder = self._parameter_placeholder()
+        placeholder = self._parameter_placeholder(index)
         normalized = str(data_type or "").strip().upper()
         if normalized == "TIMESTAMP_NS":
             return f"CAST({placeholder} AS TIMESTAMP_NS)"
@@ -340,6 +349,22 @@ class BaseConnector(ABC):
             f"SELECT {self._latest_watermark_value(self._quote_column(column), data_type)} "
             f"AS {_LATEST_ALIAS} "
             f"FROM {self._quote_listed_table(table)}"
+        )
+        return row[_LATEST_ALIAS]
+
+    def get_latest_increment_timestamp(
+        self, table: str, column: str, data_type: object, until: datetime
+    ) -> Any:
+        """Find the latest eligible cursor without allowing future rows to poison the seed."""
+        quoted = self._escape_identifier_percent(self._quote_column(column))
+        table_name = self._escape_identifier_percent(self._quote_listed_table(table))
+        bound = self._increment_watermark_parameter(
+            until, data_type
+        )
+        row = self._fetch_one(
+            f"SELECT {self._latest_watermark_value(quoted, data_type)} AS {_LATEST_ALIAS} "
+            f"FROM {table_name} WHERE {quoted} <= {self._watermark_placeholder(data_type)}",
+            (bound,),
         )
         return row[_LATEST_ALIAS]
 
