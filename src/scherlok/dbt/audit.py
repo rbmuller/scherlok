@@ -3,6 +3,11 @@
 import json
 import subprocess
 
+FAIL_ON_ERROR = "error"
+FAIL_ON_WARN = "warn"
+AUDIT_FAIL_ON_CHOICES = (FAIL_ON_ERROR, FAIL_ON_WARN)
+SEVERITY_ERROR = "ERROR"
+
 
 def selected_tests(
     project_dir: str,
@@ -83,12 +88,12 @@ def audit_tests(manifest: dict, selected: set[str], include_packages: bool = Fal
         missing.append(
             {
                 "unique_id": key,
-                "severity": str(config.get("severity", "ERROR")).upper(),
+                "severity": str(config.get("severity", SEVERITY_ERROR)).upper(),
                 "tags": sorted(node.get("tags") or []),
                 "models": sorted(models),
             }
         )
-    missing.sort(key=lambda item: (item["severity"] != "ERROR", item["unique_id"]))
+    missing.sort(key=lambda item: (item["severity"] != SEVERITY_ERROR, item["unique_id"]))
     exposed = set()
     for exposure in manifest.get("exposures", {}).values():
         exposed.update((exposure.get("depends_on") or {}).get("nodes", []))
@@ -110,7 +115,11 @@ def audit_tests(manifest: dict, selected: set[str], include_packages: bool = Fal
     return {"unselected_tests": missing, "uncovered_models": uncovered}
 
 
-def fails_audit(report: dict, fail_on: str = "error") -> bool:
+def fails_audit(report: dict, fail_on: str = FAIL_ON_ERROR) -> bool:
     """Return whether an unselected test meets the requested threshold."""
     tests = report["unselected_tests"]
-    return bool(tests) if fail_on == "warn" else any(test["severity"] == "ERROR" for test in tests)
+    return (
+        bool(tests)
+        if fail_on == FAIL_ON_WARN
+        else any(test["severity"] == SEVERITY_ERROR for test in tests)
+    )

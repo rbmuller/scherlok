@@ -23,6 +23,9 @@ does not fail the command. Use `--fail-on error` to exit 1 for an unselected
 error-severity test, or `--fail-on warn` to exit 1 for any unselected test.
 Use `--output json` for automation.
 
+The audit does not apply `--exclude`. Pass the selection the production job
+actually runs after exclusions, or excluded tests may appear selected.
+
 The audit reads manifest metadata and selection results. dbt uses the profile
 to parse the project. The audit cannot determine whether tests run before or
 after publication, since orchestration order is outside the manifest.

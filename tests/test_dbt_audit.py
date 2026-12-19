@@ -177,6 +177,24 @@ def test_cli_gate_and_json(tmp_path, monkeypatch):
     assert json.loads(result.stdout)["unselected_tests"][0]["severity"] == "ERROR"
 
 
+def test_cli_text_shows_empty_sections(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "manifest.json").write_text(json.dumps(manifest()), encoding="utf-8")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a, 0, '{"unique_id":"test.p.a"}\n{"unique_id":"test.p.b"}', ""
+        ),
+    )
+    result = CliRunner().invoke(
+        app, ["dbt-audit", "--project-dir", str(tmp_path), "--select", "tag:standard"]
+    )
+    assert result.exit_code == 0
+    assert result.stdout.count("  none") == 2
+
+
 def test_relationship_only_covers_its_attached_model():
     data = manifest()
     data["nodes"]["test.p.relationship"] = {

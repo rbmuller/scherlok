@@ -53,6 +53,7 @@ from scherlok.config import (
 )
 from scherlok.connectors import get_connector
 from scherlok.connectors.base import UNKNOWN_NAMESPACE, RelationNamespace
+from scherlok.dbt.audit import AUDIT_FAIL_ON_CHOICES
 from scherlok.dbt.manifest import DEFAULT_TARGET_PATH
 from scherlok.dbt.relations import (
     VisibleTables,
@@ -2704,7 +2705,6 @@ def version() -> None:
     console.print(f"scherlok [bold]{__version__}[/bold]")
 
 
-
 @app.command(name="dbt-audit")
 def dbt_audit(
     project_dir: str = typer.Option(".", "--project-dir"),
@@ -2719,9 +2719,11 @@ def dbt_audit(
         False, "--include-packages", help="Include tests and models from installed packages."
     ),
     fail_on: str = typer.Option(
-        None, "--fail-on", help="Exit 1 for unselected tests at severity error or warn."
+        None,
+        "--fail-on",
+        help="Exit 1 for unselected tests: " + ", ".join(AUDIT_FAIL_ON_CHOICES) + ".",
     ),
-    output: str = typer.Option("text", "--output"),
+    output: str = typer.Option(OUTPUT_TEXT, "--output"),
 ) -> None:
     """Audit which manifest tests the production selectors run."""
     from scherlok.dbt.audit import audit_tests, fails_audit, selected_tests
@@ -2738,8 +2740,11 @@ def dbt_audit(
     if json_mode:
         set_stderr(True)
     try:
-        if fail_on is not None and fail_on.lower() not in ("error", "warn"):
-            out_error("[red]Invalid --fail-on value. Use 'error' or 'warn'.[/red]")
+        if fail_on is not None and fail_on.lower() not in AUDIT_FAIL_ON_CHOICES:
+            choices = " or ".join(f"'{choice}'" for choice in AUDIT_FAIL_ON_CHOICES)
+            out_error(
+                f"[red]Invalid --fail-on value '{rich_escape(fail_on)}'. Use {choices}.[/red]"
+            )
             raise typer.Exit(1)
         try:
             manifest = load_manifest(project_dir)
@@ -2752,9 +2757,13 @@ def dbt_audit(
             print(json.dumps(report))
         else:
             typer.echo("Tests not selected:")
+            if not report["unselected_tests"]:
+                typer.echo("  none")
             for test in report["unselected_tests"]:
                 typer.echo(f"  {test['severity']} {test['unique_id']} ({', '.join(test['tags'])})")
             typer.echo("Models without selected tests (exposed first):")
+            if not report["uncovered_models"]:
+                typer.echo("  none")
             for model in report["uncovered_models"]:
                 typer.echo(f"  {model}")
     finally:
@@ -2762,6 +2771,7 @@ def dbt_audit(
             set_stderr(False)
     if fail_on is not None and fails_audit(report, fail_on.lower()):
         raise typer.Exit(1)
+
 
 if __name__ == "__main__":
     app()
