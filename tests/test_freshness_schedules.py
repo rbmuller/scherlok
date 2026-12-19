@@ -12,6 +12,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
+from random import Random
 
 import pytest
 
@@ -109,6 +110,26 @@ def test_learned_business_schedule_ignores_nights_and_weekends(weekdays_only):
                 TABLE, reading, previous, history=history[-35 * 24:], now=now
             )
             assert alerts == [], now
+        history.append(reading)
+        previous = reading
+
+
+def test_daily_load_at_random_time_does_not_raise_critical():
+    random = Random(1)
+    loads = [MONDAY + timedelta(days=day, minutes=random.randint(120, 360)) for day in range(42)]
+    history = []
+    previous = None
+    for hour in range(42 * 24):
+        now = MONDAY + timedelta(hours=hour, minutes=WATCH_MINUTE)
+        index = bisect_right(loads, now)
+        if not index:
+            continue
+        reading = _scheduled_reading(now, loads[index - 1])
+        if previous is not None and hour >= 21 * 24:
+            alerts = detect_freshness_anomalies(
+                TABLE, reading, previous, history=history[-35 * 24:], now=now
+            )
+            assert all(alert["severity"].value != "CRITICAL" for alert in alerts), now
         history.append(reading)
         previous = reading
 

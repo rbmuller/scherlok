@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
-from statistics import median
 
 from scherlok.detector.anomaly_types import FRESHNESS_CRITICAL, FRESHNESS_STALE
 from scherlok.detector.fields import METRIC_HOURS_SINCE_UPDATE, make_anomaly
@@ -14,7 +13,7 @@ from scherlok.profiler.freshness import (
     LAST_MODIFIED,
     SOURCE_COLUMN,
     SOURCE_METADATA,
-    _as_utc_datetime,
+    as_utc_datetime,
 )
 
 # If hours_since_update doubles vs stored profile, something may be wrong
@@ -26,6 +25,7 @@ FRESHNESS_CRITICAL_MULTIPLIER = 4.0
 FRESHNESS_MIN_HOURS = 1.0
 FRESHNESS_HISTORY_DAYS = 35
 MIN_WEEKLY_SAMPLES = 3
+RECENT_HISTORY_EXCLUSION = timedelta(hours=12)
 
 
 def _scheduled_age(
@@ -40,15 +40,15 @@ def _scheduled_age(
     samples: dict[tuple[int, int], dict[object, float]] = {hour: {} for hour in hours}
     weeks: dict[tuple[int, int], set[tuple[int, int]]] = {hour: set() for hour in hours}
     for profile in sorted(history, key=lambda item: str(item.get("_created_at") or "")):
-        taken = _as_utc_datetime(profile.get("_created_at"))
-        updated = _as_utc_datetime(profile.get(LAST_MODIFIED))
+        taken = as_utc_datetime(profile.get("_created_at"))
+        updated = as_utc_datetime(profile.get(LAST_MODIFIED))
         age = profile.get(HOURS_SINCE_UPDATE)
         if (
             taken is None
             or updated is None
             or not isinstance(age, (int, float))
             or age < 0
-            or taken >= now
+            or taken >= now - RECENT_HISTORY_EXCLUSION
             or (taken.weekday(), taken.hour) not in hours
             or _source(profile) != source
         ):
@@ -62,7 +62,7 @@ def _scheduled_age(
     if len(samples[center]) < MIN_WEEKLY_SAMPLES:
         return None
     return max(
-        median(values.values()) for values in samples.values() if len(values) >= MIN_WEEKLY_SAMPLES
+        max(values.values()) for values in samples.values() if len(values) >= MIN_WEEKLY_SAMPLES
     )
 
 

@@ -56,7 +56,7 @@ from scherlok.profiler.distribution import profile_distributions
 from scherlok.profiler.freshness import (
     FRESHNESS_COLUMN,
     LAST_MODIFIED,
-    _as_utc_datetime,
+    as_utc_datetime,
     increment_column,
     is_increment_update_column,
     profile_freshness,
@@ -494,7 +494,7 @@ def _valid_increment_watermark(
 ) -> date | datetime | str | None:
     """Normalize a cursor and reject invalid or implausibly future timestamps."""
     normalized = _normalize_increment_watermark(value, data_type)
-    moment = _as_utc_datetime(value)
+    moment = as_utc_datetime(value)
     if normalized is None or moment is None:
         return None
     if moment > until:
@@ -530,7 +530,7 @@ def _normalize_increment_watermark(
         and len(match.group(1)) > 6
     ):
         return value
-    return _as_utc_datetime(value)
+    return as_utc_datetime(value)
 
 
 def _column_type(columns: list[dict], name: str) -> object:
@@ -554,7 +554,7 @@ def _increment_watermark_profile(
     elif str(data_type or "").strip().lower() == "date" and isinstance(watermark, date):
         last_modified = watermark.isoformat()
     else:
-        moment = _as_utc_datetime(watermark)
+        moment = as_utc_datetime(watermark)
         last_modified = moment.isoformat() if moment is not None else None
     return {
         FRESHNESS_COLUMN: freshness_column_name,
