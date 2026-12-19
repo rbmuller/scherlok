@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Databricks SQL connections** � Monitor Unity Catalog tables using a warehouse connection and a token from the environment. ([#37](https://github.com/rbmuller/scherlok/issues/37))
+- **Databricks SQL connections** — Monitor Unity Catalog tables using a warehouse connection and a token from the environment. ([#37](https://github.com/rbmuller/scherlok/issues/37))
 
 ## [1.6.0] — 2026-12-17
 
