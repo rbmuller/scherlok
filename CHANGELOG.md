@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **DuckDB schema selection** — `duckdb:///path/to/file.db/@schema/dev` profiles the selected schema, including for MotherDuck connections. ([#150](https://github.com/rbmuller/scherlok/issues/150))
+
 ## [1.6.0] — 2026-12-17
 
 ### Added

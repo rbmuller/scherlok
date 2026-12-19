@@ -109,7 +109,10 @@ class DuckDBConnector(BaseConnector):
             parsed.netloc.lower().startswith(MD_PREFIX)
             or parsed.path.lower().startswith("/" + MD_PREFIX)
         ):
-            path = motherduck_path(self.connection_string)
+            url = self.connection_string
+            if not parsed.query and not parsed.fragment and SCHEMA_PATH_MARKER in parsed.path:
+                url = url.rsplit(SCHEMA_PATH_MARKER, 1)[0]
+            path = motherduck_path(url)
             if not path:
                 raise ValueError(
                     "MotherDuck names allow only ASCII letters, digits, underscores and hyphens. "

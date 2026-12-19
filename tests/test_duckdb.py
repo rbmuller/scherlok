@@ -456,3 +456,14 @@ def test_in_memory_schema_is_used_for_queries():
         assert connector.get_column_stats("items", "value")["mean"] == 42
     finally:
         connector.close()
+
+
+@pytest.mark.parametrize("url", ["duckdb://md:my_db", "duckdb:///md:my_db"])
+def test_motherduck_schema_marker(url):
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector(f"{url}/@schema/Dev%20space")
+    assert connector._database_path() == "md:my_db"
+    assert connector.schema == "Dev space"
+    with pytest.raises(ValueError):
+        DuckDBConnector(f"{url}/@schema/dev?token=secret")._database_path()
