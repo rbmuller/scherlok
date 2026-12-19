@@ -1,5 +1,6 @@
 """Databricks SQL connector for Unity Catalog tables."""
 
+import logging
 import os
 from collections.abc import Sequence
 from datetime import date, datetime
@@ -22,6 +23,8 @@ from scherlok.connectors.base import (
     is_numeric_type,
 )
 
+logger = logging.getLogger(__name__)
+
 DATABRICKS_SCHEME = "databricks"
 DATABRICKS_TOKEN_ENV = "DATABRICKS_TOKEN"
 CATALOG_PARAM = "catalog"
@@ -29,7 +32,8 @@ SCHEMA_PARAM = "schema"
 HTTP_PATH_PARAM = "http_path"
 DELTA_WRITE_OPERATIONS = frozenset({
     "WRITE", "MERGE", "UPDATE", "DELETE", "STREAMING UPDATE", "COPY INTO",
-    "CREATE TABLE AS SELECT", "REPLACE TABLE AS SELECT",
+    "CREATE TABLE AS SELECT", "REPLACE TABLE AS SELECT", "CREATE OR REPLACE TABLE AS SELECT",
+    "TRUNCATE", "RESTORE",
 })
 
 
@@ -71,6 +75,7 @@ class DatabricksConnector(BaseConnector):
                 catalog=self._catalog,
                 schema=self._schema,
                 use_inline_params=False,
+                session_configuration={"timezone": "UTC"},
             )
             return True
         except Exception as exc:
@@ -220,8 +225,8 @@ class DatabricksConnector(BaseConnector):
                     and row.get("timestamp")
                 ):
                     return self._timestamp(row.get("timestamp"))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Delta history unavailable for %s (%s)", table, type(exc).__name__)
         try:
             rows = self._query(
                 f"SELECT last_altered FROM {self._metadata('tables')} "

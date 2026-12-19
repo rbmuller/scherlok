@@ -56,6 +56,7 @@ def test_sql_connection_uses_environment_token(connector, monkeypatch):
         catalog="Sales",
         schema="Raw",
         use_inline_params=False,
+        session_configuration={"timezone": "UTC"},
     )
     connector.close()
     sql.connect.return_value.close.assert_called_once()
@@ -181,3 +182,14 @@ def test_dbt_profile_never_embeds_token():
     assert DatabricksConnector(url).namespace().schema == "Raw"
     with pytest.raises(ProfileResolutionError):
         _databricks_connection_string({"host": "workspace.example"})
+
+
+@pytest.mark.parametrize(
+    "operation", ["TRUNCATE", "RESTORE", "CREATE OR REPLACE TABLE AS SELECT"]
+)
+def test_data_replacement_history_is_a_write(connector, monkeypatch, operation):
+    stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    query = MagicMock(return_value=[{"operation": operation, "timestamp": stamp}])
+    monkeypatch.setattr(connector, "_query", query)
+    assert connector.get_last_modified("orders") == stamp
+    assert query.call_count == 1
