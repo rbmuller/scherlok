@@ -1,7 +1,7 @@
 """Draft ODCS contracts from stored aggregate profiles only."""
 
 from datetime import datetime
-from math import isfinite
+from math import ceil, floor, isfinite
 from statistics import median
 from uuid import NAMESPACE_URL, uuid5
 
@@ -11,8 +11,17 @@ from scherlok.detector.adaptive import (
     MIN_ADAPTIVE_SAMPLES,
     adaptive_baseline,
 )
+from scherlok.detector.fields import METRIC_DISTINCT_COUNT, METRIC_NULL_RATE, METRIC_ROW_COUNT
 from scherlok.service import SCHEMA_PROFILE, VOLUME_PROFILE
 from scherlok.store.sqlite import DISTRIBUTION_PROFILE_PREFIX, ProfileStore
+
+ODCS_API_VERSION = "v3.2.0"
+ODCS_KIND = "DataContract"
+ODCS_STATUS = "proposed"
+ODCS_LIBRARY = "library"
+ODCS_ROW_COUNT = "rowCount"
+ODCS_NULL_VALUES = "nullValues"
+ODCS_DUPLICATE_VALUES = "duplicateValues"
 
 
 def _description(history: list[dict]) -> str:
@@ -50,8 +59,13 @@ def _same_reading(a: dict, b: dict) -> bool:
     except (KeyError, ValueError, TypeError):
         return False
 
+
 def _rule(metric: str, history: list[dict], **kwargs: object) -> dict:
-    return {"type": "library", "metric": metric, "description": _description(history), **kwargs}
+    return {"type": ODCS_LIBRARY, "metric": metric, "description": _description(history), **kwargs}
+
+
+def volume_reading_count(store: ProfileStore, table: str) -> int:
+    return len(_history(store, table, VOLUME_PROFILE))
 
 
 def draft_contract(store: ProfileStore, table: str, scope: str | None = None) -> dict:
@@ -61,28 +75,31 @@ def draft_contract(store: ProfileStore, table: str, scope: str | None = None) ->
         raise ValueError(f"No stored schema for {table}; run watch first.")
     volume = _history(store, table, VOLUME_PROFILE)
     result = {
-        "apiVersion": "v3.2.0",
-        "kind": "DataContract",
+        "apiVersion": ODCS_API_VERSION,
+        "kind": ODCS_KIND,
         "version": "0.1.0",
         "id": str(uuid5(NAMESPACE_URL, f"scherlok:{scope or ''}:{table}")),
         "name": table,
-        "status": "proposed",
+        "status": ODCS_STATUS,
         "schema": [{"name": table, "properties": []}],
     }
     obj = result["schema"][0]
     enough_history = len(volume) >= MIN_ADAPTIVE_SAMPLES
-    counts = [r.get("row_count") for r in volume]
-    bounds = _bounds(volume, "row_count")
+    counts = [r.get(METRIC_ROW_COUNT) for r in volume]
+    bounds = _bounds(volume, METRIC_ROW_COUNT)
     if bounds and enough_history and all(type(n) in (int, float) and isfinite(n) for n in counts):
         if len(set(counts)) > 1 and all(
             a >= b for a, b in zip(counts, counts[1:])
         ):
-            rule = _rule("rowCount", volume, unit="rows", mustBeGreaterOrEqualTo=min(counts))
-        elif bounds[0] == bounds[1]:
-            rule = _rule("rowCount", volume, unit="rows", mustBe=max(0, bounds[0]))
+            rule = _rule(
+                ODCS_ROW_COUNT, volume, unit="rows",
+                mustBeGreaterOrEqualTo=max(0, floor(min(counts)))
+            )
+        elif bounds[0] == bounds[1] and bounds[0].is_integer():
+            rule = _rule(ODCS_ROW_COUNT, volume, unit="rows", mustBe=max(0, int(bounds[0])))
         else:
-            rule = _rule("rowCount", volume, unit="rows",
-                         mustBeBetween=[max(0, bounds[0]), max(0, bounds[1])])
+            rule = _rule(ODCS_ROW_COUNT, volume, unit="rows",
+                         mustBeBetween=[max(0, floor(bounds[0])), max(0, ceil(bounds[1]))])
         obj["quality"] = [rule]
     for col in schema.get("columns", []):
         name = col.get("name")
@@ -95,20 +112,21 @@ def draft_contract(store: ProfileStore, table: str, scope: str | None = None) ->
             prop["required"] = True
         history = _history(store, table, f"{DISTRIBUTION_PROFILE_PREFIX}{name}")
         quality = []
-        bounds = _bounds(history, "null_rate")
+        bounds = _bounds(history, METRIC_NULL_RATE)
         if bounds and enough_history:
-            if all(r.get("null_rate") == 0 for r in history):
-                quality.append(_rule("nullValues", history, unit="percent", mustBe=0))
+            if all(r.get(METRIC_NULL_RATE) == 0 for r in history):
+                quality.append(_rule(ODCS_NULL_VALUES, history, unit="percent", mustBe=0))
             else:
-                quality.append(_rule("nullValues", history, unit="percent",
+                quality.append(_rule(ODCS_NULL_VALUES, history, unit="percent",
                                      mustBeLessOrEqualTo=min(100, max(0, bounds[1] * 100))))
         # Profiles in one transaction have nearby timestamps; reject ambiguous matches.
         if len(history) == len(volume) and len(history) >= MIN_ADAPTIVE_SAMPLES and all(
-            _same_reading(d, v) and isinstance(v.get("row_count"), int) and v["row_count"] > 0
-            and d.get("distinct_count") == v["row_count"]
+            _same_reading(d, v) and isinstance(v.get(METRIC_ROW_COUNT), int)
+            and v[METRIC_ROW_COUNT] > 0
+            and d.get(METRIC_DISTINCT_COUNT) == v[METRIC_ROW_COUNT]
             for d, v in zip(history, volume)
         ):
-            quality.append(_rule("duplicateValues", history, mustBe=0))
+            quality.append(_rule(ODCS_DUPLICATE_VALUES, history, mustBe=0))
         if quality:
             prop["quality"] = quality
         obj["properties"].append(prop)

@@ -31,6 +31,7 @@ def test_contract_validates_and_learns_from_store(tmp_path):
         store.close()
 
 
+
 def test_insufficient_history_and_missing_schema(tmp_path):
     store = ProfileStore(tmp_path / "profiles.db", scope="test")
     try:
@@ -47,6 +48,7 @@ def test_insufficient_history_and_missing_schema(tmp_path):
     finally:
         store.close()
 
+
 def test_variable_bounds_and_unaligned_profiles(tmp_path):
     store = ProfileStore(tmp_path / "profiles.db", scope="test")
     try:
@@ -60,10 +62,13 @@ def test_variable_bounds_and_unaligned_profiles(tmp_path):
         doc = draft_contract(store, "orders")
         fixture = Path(__file__).parent / "fixtures/odcs-json-schema-v3.2.0.json"
         jsonschema.validate(doc, json.loads(fixture.read_text()))
-        assert "mustBeBetween" in doc["schema"][0]["quality"][0]
+        band = doc["schema"][0]["quality"][0]["mustBeBetween"]
+        assert all(type(bound) is int for bound in band)
+        assert band[0] < 96 and band[1] > 110
         assert doc["schema"][0]["properties"][0]["quality"][0]["metric"] == "nullValues"
     finally:
         store.close()
+
 
 
 def test_mcp_uses_store_without_connecting(tmp_path, monkeypatch):
@@ -75,6 +80,7 @@ def test_mcp_uses_store_without_connecting(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_open_store", lambda _: store)
     monkeypatch.setattr(server, "_connect", lambda: pytest.fail("warehouse accessed"))
     assert server.contract("orders")["name"] == "orders"
+
 
 def test_cli_prints_json_and_reports_missing_schema(tmp_path, monkeypatch):
     from typer.testing import CliRunner
@@ -93,7 +99,12 @@ def test_cli_prints_json_and_reports_missing_schema(tmp_path, monkeypatch):
     result = runner.invoke(cli.app, ["contract", "orders"])
     assert result.exit_code == 0
     assert json.loads(result.stdout)["name"] == "orders"
+    assert "0 volume readings; learned rules need 5" in result.stderr
+    target = tmp_path / "draft.json"
+    assert runner.invoke(cli.app, ["contract", "orders", "--file", str(target)]).exit_code == 0
+    assert json.loads(target.read_text())["name"] == "orders"
     assert runner.invoke(cli.app, ["contract", "missing"]).exit_code == 1
+
 
 def test_real_duckdb_file_history_drafts_without_warehouse(tmp_path, monkeypatch):
     pytest.importorskip("duckdb")

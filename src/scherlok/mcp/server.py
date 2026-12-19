@@ -462,6 +462,7 @@ def contract(table: str) -> dict[str, Any]:
     finally:
         store.close()
 
+
 _TOOLS = [contract, list_tables, investigate, watch, status, history, check, verify, reconcile]
 
 

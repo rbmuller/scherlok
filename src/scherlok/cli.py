@@ -171,6 +171,9 @@ def _root_callback(
     set_verbosity(verbose=verbose, quiet=quiet)
 
 
+NO_CONNECTION_MESSAGE = "No connection configured. Run scherlok connect <connection_string> first."
+
+
 def _get_connector_or_exit() -> object:
     """Load config and return a connected connector, or exit with error.
 
@@ -182,10 +185,7 @@ def _get_connector_or_exit() -> object:
     if not conn_str:
         # out_error, not console.print: under --output json this must reach
         # stderr, never the stdout reserved for the payload.
-        out_error(
-            "[red]No connection configured.[/red] "
-            "Run [bold]scherlok connect <connection_string>[/bold] first."
-        )
+        out_error(f"[red]{NO_CONNECTION_MESSAGE}[/red]")
         raise typer.Exit(code=1)
     connector = get_connector(conn_str)
     if not connector.connect():
@@ -2707,32 +2707,44 @@ def version() -> None:
 @app.command()
 def contract(
     table: str,
-    output: Path | None = typer.Option(None, "--output", help="Write JSON to this file."),
+    file: Path | None = typer.Option(None, "--file", help="Write JSON to this file."),
 ) -> None:
     """Draft an ODCS contract from stored profiles for human review."""
-    from scherlok.contract import draft_contract
+    from scherlok.contract import draft_contract, volume_reading_count
+    from scherlok.detector.adaptive import MIN_ADAPTIVE_SAMPLES
 
     conn = ScherlokConfig.load().get_connection_string()
     if not conn:
-        out_error("Configure a connection with scherlok connect first.")
+        out_error(f"[red]{NO_CONNECTION_MESSAGE}[/red]")
         raise typer.Exit(1)
     store = _open_store(conn)
     try:
         document = draft_contract(store, table, connection_scope(conn))
         rendered = json.dumps(document, indent=2) + "\n"
-        if output:
-            output.write_text(rendered, encoding="utf-8")
+        if file:
+            file.write_text(rendered, encoding="utf-8")
         else:
             typer.echo(rendered, nl=False)
         if not any("quality" in obj for obj in document["schema"]) and not any(
             "quality" in prop for obj in document["schema"] for prop in obj["properties"]
         ):
-            typer.echo("No learned rules: insufficient or unusable history.", err=True)
+            count = volume_reading_count(store, table)
+            if count < MIN_ADAPTIVE_SAMPLES:
+                typer.echo(
+                    f"{count} volume readings; learned rules need {MIN_ADAPTIVE_SAMPLES}. "
+                    "Run watch again later.", err=True,
+                )
+            else:
+                typer.echo(
+                    f"{count} volume readings; no stable rules could be learned. "
+                    "Review profile history or run watch again later.", err=True,
+                )
     except (ValueError, OSError) as exc:
-        out_error(str(exc))
+        out_error(f"[red]{rich_escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
     finally:
         store.close()
+
 
 if __name__ == "__main__":
     app()

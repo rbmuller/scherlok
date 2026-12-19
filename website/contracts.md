@@ -1,7 +1,7 @@
 # Draft data contracts
 
 Run `scherlok contract orders` to print a proposed ODCS v3.2.0 contract from
-the configured connection's stored profiles. Use `--output orders.json` to
+the configured connection's stored profiles. Use `--file orders.json` to
 write the draft to a file. JSON is valid YAML and requires no extra dependency.
 The MCP `contract` tool returns the same document.
 
