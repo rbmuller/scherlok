@@ -114,12 +114,18 @@ def test_delta_history_precedes_metadata(connector, monkeypatch):
     assert query.call_count == 1
 
 
-def test_history_failure_falls_back_to_catalog(connector, monkeypatch):
+def test_history_failure_falls_back_to_catalog(connector, monkeypatch, caplog):
     query = MagicMock(
-        side_effect=[RuntimeError("not Delta"), [{"last_altered": "2026-01-01T00:00:00"}]]
+        side_effect=[
+            RuntimeError("permission denied secret"), [{"last_altered": "2026-01-01T00:00:00"}]
+        ]
     )
     monkeypatch.setattr(connector, "_query", query)
-    assert connector.get_last_modified("orders") == datetime(2026, 1, 1)
+    monkeypatch.setenv("DATABRICKS_TOKEN", "secret")
+    with caplog.at_level("DEBUG"):
+        assert connector.get_last_modified("orders") == datetime(2026, 1, 1)
+    assert "permission denied [redacted]" in caplog.text
+    assert "secret" not in caplog.text
     assert query.call_args.args[1] == ("sales", "raw", "orders")
 
 

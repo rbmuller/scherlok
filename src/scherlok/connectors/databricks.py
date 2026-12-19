@@ -226,7 +226,11 @@ class DatabricksConnector(BaseConnector):
                 ):
                     return self._timestamp(row.get("timestamp"))
         except Exception as exc:
-            logger.debug("Delta history unavailable for %s (%s)", table, type(exc).__name__)
+            message = str(exc)
+            token = os.environ.get(DATABRICKS_TOKEN_ENV)
+            if token:
+                message = message.replace(token, "[redacted]")
+            logger.debug("Delta history unavailable for %s: %s", table, message)
         try:
             rows = self._query(
                 f"SELECT last_altered FROM {self._metadata('tables')} "
