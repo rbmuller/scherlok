@@ -61,6 +61,7 @@ nav:
       - Test selection audit: dbt-audit.md
       - dbt package: dbt-package.md
   - CI/CD gate: ci-cd.md
+  - Data contracts: contracts.md
   - Reconcile: reconcile.md
   - Alerts: alerts.md
   - HTML dashboard: dashboard.md
