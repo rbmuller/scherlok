@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Contract drafts** — `scherlok contract TABLE` and the MCP tool propose ODCS v3.2.0 contracts from stored aggregates for review. ([#167](https://github.com/rbmuller/scherlok/issues/167))
+- **dbt test selection audit** — `scherlok dbt-audit` reports tests omitted by production selectors and models without selected tests. Use `--fail-on error` or `--fail-on warn` to gate on omitted tests. ([#166](https://github.com/rbmuller/scherlok/issues/166))
 
 ## [1.6.0] — 2026-12-17
 

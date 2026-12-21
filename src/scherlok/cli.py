@@ -53,6 +53,7 @@ from scherlok.config import (
 )
 from scherlok.connectors import get_connector
 from scherlok.connectors.base import UNKNOWN_NAMESPACE, RelationNamespace
+from scherlok.dbt.audit import AUDIT_FAIL_ON_CHOICES
 from scherlok.dbt.manifest import DEFAULT_TARGET_PATH
 from scherlok.dbt.relations import (
     VisibleTables,
@@ -2744,6 +2745,74 @@ def contract(
         raise typer.Exit(1) from exc
     finally:
         store.close()
+
+
+@app.command(name="dbt-audit")
+def dbt_audit(
+    project_dir: str = typer.Option(".", "--project-dir"),
+    profiles_dir: str = typer.Option(
+        None, "--profiles-dir", help="Path to dir containing profiles.yml."
+    ),
+    target: str = typer.Option(None, "--target", help="dbt target to use."),
+    select: list[str] = typer.Option(
+        ..., "--select", help="Production selector; repeat for each job."
+    ),
+    include_packages: bool = typer.Option(
+        False, "--include-packages", help="Include tests and models from installed packages."
+    ),
+    fail_on: str = typer.Option(
+        None,
+        "--fail-on",
+        help="Exit 1 for unselected tests: " + ", ".join(AUDIT_FAIL_ON_CHOICES) + ".",
+    ),
+    output: str = typer.Option(OUTPUT_TEXT, "--output"),
+) -> None:
+    """Audit which manifest tests the production selectors run."""
+    from scherlok.dbt.audit import audit_tests, fails_audit, selected_tests
+    from scherlok.dbt.manifest import load_manifest
+    from scherlok.output import set_stderr
+
+    output_lower = output.lower()
+    if output_lower not in OUTPUT_FORMATS:
+        out_error(
+            f"[red]Invalid --output value '{rich_escape(output)}'. Use 'text' or 'json'.[/red]"
+        )
+        raise typer.Exit(1)
+    json_mode = output_lower == OUTPUT_JSON
+    if json_mode:
+        set_stderr(True)
+    try:
+        if fail_on is not None and fail_on.lower() not in AUDIT_FAIL_ON_CHOICES:
+            choices = " or ".join(f"'{choice}'" for choice in AUDIT_FAIL_ON_CHOICES)
+            out_error(
+                f"[red]Invalid --fail-on value '{rich_escape(fail_on)}'. Use {choices}.[/red]"
+            )
+            raise typer.Exit(1)
+        try:
+            manifest = load_manifest(project_dir)
+            selected = selected_tests(project_dir, select, profiles_dir, target)
+            report = audit_tests(manifest, selected, include_packages=include_packages)
+        except (OSError, ValueError) as exc:
+            out_error(f"[red]{rich_escape(str(exc))}[/red]")
+            raise typer.Exit(1) from exc
+        if json_mode:
+            print(json.dumps(report))
+        else:
+            typer.echo("Tests not selected:")
+            if not report["unselected_tests"]:
+                typer.echo("  none")
+            for test in report["unselected_tests"]:
+                typer.echo(f"  {test['severity']} {test['unique_id']} ({', '.join(test['tags'])})")
+            typer.echo("Models without selected tests (exposed first):")
+            if not report["uncovered_models"]:
+                typer.echo("  none")
+            for model in report["uncovered_models"]:
+                typer.echo(f"  {model}")
+    finally:
+        if json_mode:
+            set_stderr(False)
+    if fail_on is not None and fails_audit(report, fail_on.lower()):
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":
