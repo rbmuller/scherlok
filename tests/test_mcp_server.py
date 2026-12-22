@@ -29,6 +29,7 @@ _HAS_MCP = importlib.util.find_spec("mcp") is not None
 pytestmark = pytest.mark.skipif(not _HAS_DUCKDB, reason="duckdb not installed")
 
 EXPECTED_TOOLS = {
+    "contract",
     "list_tables", "investigate", "watch", "status", "history", "check", "verify", "reconcile",
 }
 

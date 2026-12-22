@@ -476,6 +476,7 @@ scherlok verify [--table T] [--dbt-project DIR] [--fail-on L] [--output json] [-
 scherlok reconcile --source S --target T [--key K] [--sum C] [--tolerance X] [--rollup] [--window-column W --since A [--until B]] [--output json]  Check an output table against its input
 scherlok accept --table T --reason "..." [--yes]  Make the current state the baseline, with a recorded approval
 scherlok dbt [--project-dir .] [--output json]  Profile dbt models from manifest
+scherlok dbt-audit --select S [--fail-on error|warn] [--output json]  Audit production test selection
 scherlok dbt-run-and-watch [--build] [--output json]  Run dbt + profile in one step
 scherlok status [--output json] Quick health dashboard
 scherlok history [--days N] [--runs | --approvals] [--output json]  Past anomalies, every run, or every approval
