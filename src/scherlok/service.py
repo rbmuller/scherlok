@@ -27,6 +27,7 @@ from scherlok.connectors.base import (
     _has_submicrosecond_precision,
     _increment_column_type,
 )
+from scherlok.connectors.duckdb_url import SCHEMA_PATH_MARKER
 from scherlok.connectors.motherduck import motherduck_path
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT, adaptive_baseline
@@ -937,9 +938,14 @@ def connection_scope(connection_string: str | None) -> str | None:
     if not connection_string or "://" not in connection_string:
         return None
     # In a MotherDuck URL the colon introduces a database name, not a port.
-    if database := motherduck_path(connection_string):
-        return "duckdb:///" + database
     parts = urlsplit(connection_string)
+    database_url = connection_string
+    schema_suffix = ""
+    if not parts.query and not parts.fragment and SCHEMA_PATH_MARKER in parts.path:
+        database_url, _, schema = connection_string.rpartition(SCHEMA_PATH_MARKER)
+        schema_suffix = SCHEMA_PATH_MARKER + schema
+    if database := motherduck_path(database_url):
+        return "duckdb:///" + database + schema_suffix
     if _at_sign_after_host(parts):
         return None
     try:

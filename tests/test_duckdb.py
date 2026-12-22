@@ -467,3 +467,14 @@ def test_motherduck_schema_marker(url):
     assert connector.schema == "Dev space"
     with pytest.raises(ValueError):
         DuckDBConnector(f"{url}/@schema/dev?token=secret")._database_path()
+
+
+@pytest.mark.parametrize("url", ["duckdb://md:my_db", "duckdb:///md:my_db"])
+def test_motherduck_schema_scope(url):
+    from scherlok.service import connection_scope
+
+    scope = connection_scope(f"{url}/@schema/Dev%20space")
+    assert scope == "duckdb:///md:my_db/@schema/Dev%20space"
+    assert scope == connection_scope("duckdb:///md:my_db/@schema/Dev%20space")
+    assert scope != connection_scope("duckdb:///md:my_db")
+    assert scope != connection_scope("duckdb://md:my_db/@schema/other")
