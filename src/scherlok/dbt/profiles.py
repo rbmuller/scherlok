@@ -1,6 +1,6 @@
 """Resolve a Scherlok connection string from a dbt project's profiles.yml.
 
-Supports the adapters Scherlok speaks: postgres, bigquery, snowflake, mysql, duckdb.
+Supports the adapters Scherlok speaks: postgres, bigquery, snowflake, mysql, duckdb, databricks.
 Renders only `{{ env_var('FOO') }}` / `{{ env_var('FOO', 'default') }}` — anything
 else (full Jinja, secrets:// resolvers, etc.) raises and asks the user to pass
 --connection-string explicitly.
@@ -12,8 +12,14 @@ import os
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
+from scherlok.connectors.databricks import (
+    CATALOG_PARAM,
+    DATABRICKS_SCHEME,
+    HTTP_PATH_PARAM,
+    SCHEMA_PARAM,
+)
 from scherlok.connectors.duckdb_url import MAIN_SCHEMA as DUCKDB_DEFAULT_SCHEMA
 from scherlok.connectors.duckdb_url import SCHEMA_PATH_MARKER
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
@@ -141,6 +147,8 @@ def _output_to_connection_string(output: dict, project_dir: Path) -> str:
         return _postgres_connection_string(output)
     if adapter_type == "bigquery":
         return _bigquery_connection_string(output)
+    if adapter_type == "databricks":
+        return _databricks_connection_string(output)
     if adapter_type == "snowflake":
         return _snowflake_connection_string(output)
     if adapter_type == "mysql":
@@ -150,7 +158,7 @@ def _output_to_connection_string(output: dict, project_dir: Path) -> str:
 
     raise ProfileResolutionError(
         f"Unsupported dbt adapter '{adapter_type}'. "
-        f"Supported: postgres, bigquery, snowflake, mysql, duckdb. "
+        f"Supported: postgres, bigquery, snowflake, mysql, duckdb, databricks. "
         f"Use --connection-string to bypass profiles.yml."
     )
 
@@ -229,3 +237,18 @@ def _duckdb_connection_string(output: dict, project_dir: Path) -> str:
     if schema and schema != DUCKDB_DEFAULT_SCHEMA:
         url += f"{SCHEMA_PATH_MARKER}{quote(schema, safe='')}"
     return url
+
+
+def _databricks_connection_string(output: dict) -> str:
+    """Resolve a dbt-databricks SQL warehouse target without embedding credentials."""
+    host = output.get("host") or output.get("server_hostname")
+    path = output.get(HTTP_PATH_PARAM)
+    catalog = output.get(CATALOG_PARAM)
+    schema = output.get(SCHEMA_PARAM)
+    if not all((host, path, catalog, schema)):
+        raise ProfileResolutionError(
+            "Databricks profile needs host, http_path, catalog and schema; "
+            "use DATABRICKS_TOKEN for auth."
+        )
+    query = urlencode({HTTP_PATH_PARAM: path, CATALOG_PARAM: catalog, SCHEMA_PARAM: schema})
+    return f"{DATABRICKS_SCHEME}://{host}?{query}"

@@ -259,7 +259,7 @@ reading the artifact.
 
 Both `dbt` and `dbt-run-and-watch` accept `--output json` for CI parsers — a single JSON document on stdout, nothing else.
 
-**Supported adapters:** `postgres`, `bigquery`, `snowflake`, `mysql`, `duckdb`. For others, pass `--connection-string` explicitly.
+**Supported adapters:** `postgres`, `bigquery`, `snowflake`, `mysql`, `duckdb`, `databricks`. For others, pass `--connection-string` explicitly.
 
 📖 Full docs: [dbt integration guide →](src/scherlok/dbt/README.md)
 
@@ -434,6 +434,7 @@ The connection string names the dataset or schema, and every table in it is moni
 | Snowflake | Available |
 | MySQL | Available |
 | DuckDB | Available |
+| Databricks | Experimental |
 
 ## Remote Storage
 
@@ -536,3 +537,20 @@ We're especially looking for:
 ## License
 
 [MIT](LICENSE) — Developed by [Robson Bayer Müller](https://github.com/rbmuller)
+
+### Databricks
+
+The connector is experimental until its SQL parameters, UTC session settings,
+and Delta history behavior are confirmed against a live workspace. Please
+report your results in [#37](https://github.com/rbmuller/scherlok/issues/37).
+
+Install `scherlok[databricks]` and set `DATABRICKS_TOKEN`. Configure your
+SQL warehouse and Unity Catalog scope as follows.
+
+```sh
+scherlok connect 'databricks://workspace.example?http_path=%2Fsql%2F1&catalog=main&schema=analytics'
+```
+
+Delta freshness uses the latest history commit; catalog `LAST_ALTERED` is a
+weaker fallback that may miss data-only changes. dbt targets with host,
+http_path, catalog and schema can be resolved from profiles.yml.

@@ -171,6 +171,21 @@ Leaf marts (no descendants) get no suffix.
 
 If you hit one of these, please open an issue.
 
+### Databricks
+
+Install `scherlok[databricks]` and set `DATABRICKS_TOKEN` to a workspace
+personal access token. Use a SQL warehouse HTTP path and a Unity Catalog schema.
+
+```sh
+scherlok connect 'databricks://workspace.example?http_path=%2Fsql%2F1&catalog=main&schema=analytics'
+```
+
+The dbt adapter mapping accepts a target with `host`, `http_path`, `catalog`
+and `schema`. The token stays in the environment. Delta table freshness uses
+the latest history commit. When history is unavailable, the connector falls
+back to catalog `LAST_ALTERED`, which describes definition changes and can
+miss data-only writes. Prefer a load timestamp column for non-Delta tables.
+
 ## Production test audit
 
 See the [dbt audit guide](https://rbmuller.github.io/scherlok/dbt-audit/) for reporting tests
