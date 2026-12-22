@@ -124,7 +124,7 @@ def profile_freshness(
         if reading is None:
             continue
         value, source, column = reading
-        last_mod = _as_utc_datetime(value)
+        last_mod = as_utc_datetime(value)
         if last_mod is None:
             continue
         age = (datetime.now(timezone.utc) - last_mod).total_seconds() / SECONDS_PER_HOUR
@@ -175,7 +175,7 @@ def _is_temporal(column_type: object) -> bool:
     return normalized.startswith(TEMPORAL_TYPE_PREFIXES) or normalized == DATE_TYPE
 
 
-def _as_utc_datetime(value: object) -> datetime | None:
+def as_utc_datetime(value: object) -> datetime | None:
     """A driver's timestamp or date as an aware UTC datetime; None for anything else."""
     if isinstance(value, datetime):
         moment = value
