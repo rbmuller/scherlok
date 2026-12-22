@@ -418,6 +418,9 @@ scherlok connect mysql://user:pass@host:3306/dbname
 # DuckDB
 pip install scherlok[duckdb]
 scherlok connect duckdb:///path/to/file.db
+# Select a non-default schema (URL-encode special characters in its name):
+scherlok connect duckdb:///path/to/file.db/@schema/dev
+# dbt-duckdb profiles also use the target schema automatically.
 # MotherDuck: set motherduck_token in the environment first
 scherlok connect duckdb://md:my_db
 ```

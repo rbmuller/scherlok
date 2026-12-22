@@ -28,6 +28,7 @@ from scherlok.connectors.base import (
     _increment_column_type,
 )
 from scherlok.connectors.databricks import CATALOG_PARAM, DATABRICKS_SCHEME, SCHEMA_PARAM
+from scherlok.connectors.duckdb_url import SCHEMA_PATH_MARKER
 from scherlok.connectors.motherduck import motherduck_path
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
 from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT, adaptive_baseline
@@ -45,7 +46,7 @@ from scherlok.detector.fields import (
     METRIC_ROW_COUNT,
     anomaly_details,
 )
-from scherlok.detector.freshness import detect_freshness_anomalies
+from scherlok.detector.freshness import FRESHNESS_HISTORY_DAYS, detect_freshness_anomalies
 from scherlok.detector.new_table import (
     detect_new_table_anomalies,
     escalate_new_table_anomalies,
@@ -57,7 +58,7 @@ from scherlok.profiler.distribution import profile_distributions
 from scherlok.profiler.freshness import (
     FRESHNESS_COLUMN,
     LAST_MODIFIED,
-    _as_utc_datetime,
+    as_utc_datetime,
     increment_column,
     is_increment_update_column,
     profile_freshness,
@@ -280,7 +281,14 @@ def inspect_table(
         )
         stored_fresh = store.get_latest_profile(table, FRESHNESS_PROFILE)
         if stored_fresh:
-            anomalies.extend(detect_freshness_anomalies(table, current_fresh, stored_fresh))
+            freshness_history = store.get_profile_history(
+                table, FRESHNESS_PROFILE, days=FRESHNESS_HISTORY_DAYS
+            )
+            anomalies.extend(
+                detect_freshness_anomalies(
+                    table, current_fresh, stored_fresh, history=freshness_history
+                )
+            )
 
     current_increment: dict | None = None
     increment_watermarks: dict[str, dict] = {}
@@ -488,7 +496,7 @@ def _valid_increment_watermark(
 ) -> date | datetime | str | None:
     """Normalize a cursor and reject invalid or implausibly future timestamps."""
     normalized = _normalize_increment_watermark(value, data_type)
-    moment = _as_utc_datetime(value)
+    moment = as_utc_datetime(value)
     if normalized is None or moment is None:
         return None
     if moment > until:
@@ -524,7 +532,7 @@ def _normalize_increment_watermark(
         and len(match.group(1)) > 6
     ):
         return value
-    return _as_utc_datetime(value)
+    return as_utc_datetime(value)
 
 
 def _column_type(columns: list[dict], name: str) -> object:
@@ -548,7 +556,7 @@ def _increment_watermark_profile(
     elif str(data_type or "").strip().lower() == "date" and isinstance(watermark, date):
         last_modified = watermark.isoformat()
     else:
-        moment = _as_utc_datetime(watermark)
+        moment = as_utc_datetime(watermark)
         last_modified = moment.isoformat() if moment is not None else None
     return {
         FRESHNESS_COLUMN: freshness_column_name,
@@ -938,9 +946,14 @@ def connection_scope(connection_string: str | None) -> str | None:
     if not connection_string or "://" not in connection_string:
         return None
     # In a MotherDuck URL the colon introduces a database name, not a port.
-    if database := motherduck_path(connection_string):
-        return "duckdb:///" + database
     parts = urlsplit(connection_string)
+    database_url = connection_string
+    schema_suffix = ""
+    if not parts.query and not parts.fragment and SCHEMA_PATH_MARKER in parts.path:
+        database_url, _, schema = connection_string.rpartition(SCHEMA_PATH_MARKER)
+        schema_suffix = SCHEMA_PATH_MARKER + schema
+    if database := motherduck_path(database_url):
+        return "duckdb:///" + database + schema_suffix
     if _at_sign_after_host(parts):
         return None
     try:
