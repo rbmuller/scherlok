@@ -186,3 +186,9 @@ field `null` in `history`. See the
   an agent with shell access can run the CLI or edit the SQLite file. Real
   enforcement means running `scherlok verify` in CI against a store the agent
   has no credentials for, with `accept` run from a workflow a person triggers.
+
+## Contract drafts
+
+The `contract` tool accepts a table name and returns a proposed ODCS v3.2.0
+document from the configured connection's stored profiles. It never opens a
+warehouse connection or applies rules. See the [contract guide](https://rbmuller.github.io/scherlok/contracts/).

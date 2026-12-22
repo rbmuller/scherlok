@@ -185,3 +185,8 @@ and `schema`. The token stays in the environment. Delta table freshness uses
 the latest history commit. When history is unavailable, the connector falls
 back to catalog `LAST_ALTERED`, which describes definition changes and can
 miss data-only writes. Prefer a load timestamp column for non-Delta tables.
+
+## Production test audit
+
+See the [dbt audit guide](https://rbmuller.github.io/scherlok/dbt-audit/) for reporting tests
+that production selectors omit.
