@@ -1,6 +1,7 @@
 """Tests for DuckDBConnector using a real in-memory DuckDB database."""
 
 import importlib.util
+import sys
 
 import pytest
 
@@ -393,3 +394,87 @@ def test_motherduck_driver_errors_hide_token(monkeypatch, message, expected):
     assert not connector.connect()
     assert expected in connector.last_error
     assert "example-secret" not in connector.last_error
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file URLs tracked in #172")
+def test_file_schemas_are_profiled_separately(tmp_path):
+    from urllib.parse import quote
+
+    import duckdb
+
+    from scherlok.connectors.duckdb import DuckDBConnector
+    from scherlok.service import connection_scope
+
+    path = tmp_path / "warehouse #1.duckdb"
+    with duckdb.connect(str(path)) as db:
+        db.execute('CREATE SCHEMA "Dev space"')
+        db.execute("CREATE TABLE main.items (id INTEGER)")
+        db.execute('CREATE TABLE "Dev space".items (id INTEGER, value DOUBLE)')
+        db.execute("INSERT INTO main.items VALUES (1)")
+        db.execute('INSERT INTO "Dev space".items VALUES (1, 2.0), (2, 4.0)')
+        db.execute('CREATE TABLE "Dev space"."a.b" (id INTEGER)')
+
+    base = f"duckdb:///{quote(path.as_posix(), safe='/')}"
+    dev_url = f"{base}/@schema/{quote('Dev space', safe='')}"
+    assert connection_scope(base) != connection_scope(dev_url)
+    main = DuckDBConnector(base)
+    dev = DuckDBConnector(dev_url)
+    try:
+        assert main.connect() and dev.connect()
+        assert main.list_tables() == ["items"]
+        assert dev.list_tables() == ["a.b", "items"]
+        assert dev.namespace().schema == "Dev space"
+        assert dev.get_row_count("items") == 2
+        assert main.get_row_count("items") == 1
+        assert [c["name"] for c in dev.get_columns("items")] == ["id", "value"]
+        assert dev.get_column_stats("items", "value")["mean"] == 3
+        assert dev.get_table_stats("a.b", dev.get_columns("a.b"))["id"]["null_count"] == 0
+        assert dev.get_column_type("items", "value") == "DOUBLE"
+    finally:
+        main.close()
+        dev.close()
+
+
+def test_in_memory_schema_marker_is_not_a_file():
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:/@schema/dev")
+    assert connector._database_path() == ":memory:"
+    assert connector.schema == "dev"
+
+
+def test_in_memory_schema_is_used_for_queries():
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector("duckdb:///:memory:/@schema/dev")
+    try:
+        assert connector.connect()
+        connector._conn.execute("CREATE SCHEMA dev")
+        connector._conn.execute("CREATE TABLE dev.items AS SELECT 42 AS value")
+        assert connector.list_tables() == ["items"]
+        assert connector.get_row_count("items") == 1
+        assert connector.get_column_stats("items", "value")["mean"] == 42
+    finally:
+        connector.close()
+
+
+@pytest.mark.parametrize("url", ["duckdb://md:my_db", "duckdb:///md:my_db"])
+def test_motherduck_schema_marker(url):
+    from scherlok.connectors.duckdb import DuckDBConnector
+
+    connector = DuckDBConnector(f"{url}/@schema/Dev%20space")
+    assert connector._database_path() == "md:my_db"
+    assert connector.schema == "Dev space"
+    with pytest.raises(ValueError):
+        DuckDBConnector(f"{url}/@schema/dev?token=secret")._database_path()
+
+
+@pytest.mark.parametrize("url", ["duckdb://md:my_db", "duckdb:///md:my_db"])
+def test_motherduck_schema_scope(url):
+    from scherlok.service import connection_scope
+
+    scope = connection_scope(f"{url}/@schema/Dev%20space")
+    assert scope == "duckdb:///md:my_db/@schema/Dev%20space"
+    assert scope == connection_scope("duckdb:///md:my_db/@schema/Dev%20space")
+    assert scope != connection_scope("duckdb:///md:my_db")
+    assert scope != connection_scope("duckdb://md:my_db/@schema/other")
