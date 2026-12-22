@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Scheduled freshness checks** compare ages with the largest usual age at the same UTC hour of the week or either neighbouring hour, using up to 35 days of freshness profiles per table. Three distinct weekly loads are required, and sparse history keeps the previous-run rule. This avoids false stalls around routine pauses and one-hour schedule shifts. ([#149](https://github.com/rbmuller/scherlok/issues/149))
+- **Scheduled freshness checks** compare ages with the largest usual age at the same UTC hour of the week or either neighbouring hour, using up to 35 days of freshness profiles per table. Three distinct weekly loads are required, and sparse history keeps the previous-run rule. This avoids false stalls around routine pauses and one-hour schedule shifts. A repeated miss at the same hour can go unreported for up to five weeks while the first miss remains in the window. Loads varying by more than an hour can still alert when later than any seen at that hour. ([#149](https://github.com/rbmuller/scherlok/issues/149))
 
 ## [1.6.0] — 2026-12-17
 
