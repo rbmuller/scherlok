@@ -431,7 +431,7 @@ The connection string names the dataset or schema, and every table in it is moni
 | Snowflake | Available |
 | MySQL | Available |
 | DuckDB | Available |
-| Databricks | Available |
+| Databricks | Experimental |
 
 ## Remote Storage
 
@@ -535,6 +535,10 @@ We're especially looking for:
 [MIT](LICENSE) — Developed by [Robson Bayer Müller](https://github.com/rbmuller)
 
 ### Databricks
+
+The connector is experimental until its SQL parameters, UTC session settings,
+and Delta history behavior are confirmed against a live workspace. Please
+report your results in [#37](https://github.com/rbmuller/scherlok/issues/37).
 
 Install `scherlok[databricks]` and set `DATABRICKS_TOKEN`. Configure your
 SQL warehouse and Unity Catalog scope as follows.

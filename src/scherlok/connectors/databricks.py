@@ -30,11 +30,16 @@ DATABRICKS_TOKEN_ENV = "DATABRICKS_TOKEN"
 CATALOG_PARAM = "catalog"
 SCHEMA_PARAM = "schema"
 HTTP_PATH_PARAM = "http_path"
+REDACTED = "[redacted]"
 DELTA_WRITE_OPERATIONS = frozenset({
     "WRITE", "MERGE", "UPDATE", "DELETE", "STREAMING UPDATE", "COPY INTO",
     "CREATE TABLE AS SELECT", "REPLACE TABLE AS SELECT", "CREATE OR REPLACE TABLE AS SELECT",
     "TRUNCATE", "RESTORE",
 })
+
+
+def _redact(message: str, token: str | None) -> str:
+    return message.replace(token, REDACTED) if token else message
 
 
 class DatabricksConnector(BaseConnector):
@@ -79,7 +84,7 @@ class DatabricksConnector(BaseConnector):
             )
             return True
         except Exception as exc:
-            self._last_error = str(exc).replace(token, "[redacted]").splitlines()[0]
+            self._last_error = _redact(str(exc), token).partition("\n")[0]
             return False
 
     def close(self) -> None:
@@ -226,10 +231,7 @@ class DatabricksConnector(BaseConnector):
                 ):
                     return self._timestamp(row.get("timestamp"))
         except Exception as exc:
-            message = str(exc)
-            token = os.environ.get(DATABRICKS_TOKEN_ENV)
-            if token:
-                message = message.replace(token, "[redacted]")
+            message = _redact(str(exc), os.environ.get(DATABRICKS_TOKEN_ENV))
             logger.debug("Delta history unavailable for %s: %s", table, message)
         try:
             rows = self._query(
