@@ -37,6 +37,7 @@ from scherlok.detector.adaptive import (
     WEEKDAY_HISTORY_LIMIT,
     adaptive_baseline,
     profile_created_at,
+    weekday_baseline_differs,
     weekday_history,
 )
 from scherlok.detector.anomaly import detect_volume_anomalies
@@ -306,7 +307,8 @@ def inspect_table(
         and not sampled
         and not skip_increments
     ):
-        until = datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE
+        run_time = datetime.now(timezone.utc)
+        until = run_time + INCREMENT_FUTURE_TOLERANCE
         data_type = _column_type(columns, increment_col)
         watermark_type = _increment_watermark_profile_type(increment_col)
         stored_watermark_profile = store.get_latest_profile(table, watermark_type)
@@ -375,7 +377,7 @@ def inspect_table(
                                     stored_increment,
                                     matching_history,
                                     update_timestamp=is_increment_update_column(increment_col),
-                                    now=until,
+                                    now=run_time,
                                 )
                             )
                     increment_watermarks[increment_col] = _increment_watermark_profile(
@@ -615,7 +617,10 @@ def _increment_anomalies(
     """Compare per-load aggregates with their prior median/MAD history."""
     same_weekday = weekday_history(history, now=now)
     has_weekday_bucket = len(same_weekday) >= MIN_ADAPTIVE_SAMPLES
-    if has_weekday_bucket:
+    use_weekday_bucket = has_weekday_bucket and weekday_baseline_differs(
+        history, same_weekday, ROW_COUNT, now=now
+    )
+    if use_weekday_bucket:
         volume_history = same_weekday
         volume_stored = max(
             same_weekday,

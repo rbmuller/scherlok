@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from datetime import date, datetime, timedelta, timezone
+from random import Random
 
 import pytest
 
@@ -847,9 +848,24 @@ def test_whole_table_volume_detection_remains_unchanged():
 
 
 @requires_duckdb
-def test_inspect_table_fetches_beyond_thirty_increment_profiles_for_weekday_buckets(tmp_path):
+def test_inspect_table_fetches_beyond_thirty_increment_profiles_for_weekday_buckets(
+    tmp_path, monkeypatch
+):
+    import scherlok.service as service_module
+
     connector, store, latest = _setup(tmp_path)
-    today = datetime.now(timezone.utc).replace(hour=9, minute=0, second=0, microsecond=0)
+    fixed_now = (latest.replace(tzinfo=timezone.utc) + timedelta(days=2)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
+
+    monkeypatch.setattr(service_module, "datetime", FrozenDatetime)
+
+    today = fixed_now.replace(hour=9, minute=0, second=0, microsecond=0)
     today_weekday = today.weekday()
     # Seed 8 weeks (56 daily profiles > ADAPTIVE_HISTORY_LIMIT=30) where today's weekday
     # always loads ~400 rows and all other days load ~1000 rows.
@@ -881,7 +897,9 @@ def test_inspect_table_fetches_beyond_thirty_increment_profiles_for_weekday_buck
 
     # Normal load for today's weekday (~400) should produce zero increment volume alerts.
     _append(connector, 100_000, 400, latest + timedelta(seconds=1), 0)
-    normal_anomalies, _ = inspect_table(connector, store, "orders")
+    normal_anomalies, normal_reading = inspect_table(connector, store, "orders")
+    assert normal_reading.increment is not None
+    assert normal_reading.increment["row_count"] == 400
     assert not any(
         a.get("metric") == METRIC_INCREMENT_ROW_COUNT for a in normal_anomalies
     )
@@ -897,8 +915,117 @@ def test_inspect_table_fetches_beyond_thirty_increment_profiles_for_weekday_buck
             LAST_MODIFIED: (latest + timedelta(seconds=1)).replace(tzinfo=timezone.utc).isoformat(),
         },
     )
-    drop_anomalies, _ = inspect_table(connector, store, "orders")
+    drop_anomalies, drop_reading = inspect_table(connector, store, "orders")
+    assert drop_reading.increment is not None
+    assert drop_reading.increment["row_count"] == 200
     [finding] = [a for a in drop_anomalies if a.get("metric") == METRIC_INCREMENT_ROW_COUNT]
     assert finding["type"] == VOLUME_DROP
     assert finding["severity"] == Severity.CRITICAL
     assert finding["current"] == 200
+
+
+@requires_duckdb
+def test_inspect_table_uses_run_time_for_weekday_bucket_at_2357_utc(tmp_path, monkeypatch):
+    import scherlok.service as service_module
+
+    connector, store, latest = _setup(tmp_path)
+    # 23:57 UTC: run_time + 5 min tolerance crosses into 00:02 UTC of the next weekday.
+    run_time = (latest.replace(tzinfo=timezone.utc) + timedelta(days=2)).replace(
+        hour=23, minute=57, second=0, microsecond=0
+    )
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return run_time if tz is not None else run_time.replace(tzinfo=None)
+
+    monkeypatch.setattr(service_module, "datetime", FrozenDatetime)
+
+    # Seed 6 weeks where run_time's weekday loads ~400 rows and all other weekdays load ~1000.
+    jitter = (-20, -10, 0, 10, 20, -5)
+    for days_ago in range(6 * 7, 0, -1):
+        ts = run_time - timedelta(days=days_ago)
+        week_idx = (days_ago - 1) // 7
+        base = 400 if ts.weekday() == run_time.weekday() else 1000
+        store.save_profile(
+            "orders",
+            "increment",
+            {
+                "row_count": base + jitter[week_idx],
+                "freshness_column": "loaded_at",
+                "columns": {},
+            },
+        )
+        row_id = store._conn.execute("SELECT MAX(id) FROM profiles").fetchone()[0]
+        store._conn.execute(
+            "UPDATE profiles SET created_at = ? WHERE id = ?",
+            (ts.isoformat(), row_id),
+        )
+        store._conn.commit()
+
+    _append(connector, 100_000, 400, latest + timedelta(seconds=1), 0)
+    anomalies, reading = inspect_table(connector, store, "orders")
+
+    assert reading.increment is not None
+    assert reading.increment["row_count"] == 400
+    assert not any(a.get("metric") == METRIC_INCREMENT_ROW_COUNT for a in anomalies)
+
+
+def test_seeded_random_no_weekly_pattern_matches_full_history_noise():
+    start = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
+    weekday_aware = {Severity.INFO: 0, Severity.WARNING: 0, Severity.CRITICAL: 0}
+    full_history = {Severity.INFO: 0, Severity.WARNING: 0, Severity.CRITICAL: 0}
+
+    for seed in range(10):
+        rng = Random(seed)
+        history: list[dict] = []
+        for day in range(13 * 7):
+            now = start + timedelta(days=day)
+            count = max(1, round(1000 * (1.0 + rng.gauss(0, 0.05))))
+            current = {"row_count": count, "columns": {}}
+            if history and day // 7 >= 5:
+                for anomaly in _increment_anomalies(
+                    "events", current, history[0], history, now=now
+                ):
+                    if anomaly.get("metric") == METRIC_INCREMENT_ROW_COUNT:
+                        weekday_aware[anomaly["severity"]] += 1
+                for anomaly in detect_volume_anomalies(
+                    "events", current, history[0], history=history[:ADAPTIVE_HISTORY_LIMIT]
+                ):
+                    full_history[anomaly["severity"]] += 1
+            history.insert(0, {**current, "_created_at": now.isoformat()})
+
+    assert weekday_aware == full_history
+    assert weekday_aware[Severity.WARNING] == 0
+    assert weekday_aware[Severity.CRITICAL] == 0
+
+
+def test_seeded_random_weekends_thirty_five_percent_smaller_suppresses_routine_warnings():
+    start = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
+    weekday_aware = {Severity.INFO: 0, Severity.WARNING: 0, Severity.CRITICAL: 0}
+    full_history = {Severity.INFO: 0, Severity.WARNING: 0, Severity.CRITICAL: 0}
+
+    for seed in range(10):
+        rng = Random(seed)
+        history: list[dict] = []
+        for day in range(13 * 7):
+            now = start + timedelta(days=day)
+            base = 650 if now.weekday() >= 5 else 1000
+            count = max(1, round(base * (1.0 + rng.gauss(0, 0.05))))
+            current = {"row_count": count, "columns": {}}
+            if history and day // 7 >= 5:
+                for anomaly in _increment_anomalies(
+                    "payments", current, history[0], history, now=now
+                ):
+                    if anomaly.get("metric") == METRIC_INCREMENT_ROW_COUNT:
+                        weekday_aware[anomaly["severity"]] += 1
+                for anomaly in detect_volume_anomalies(
+                    "payments", current, history[0], history=history[:ADAPTIVE_HISTORY_LIMIT]
+                ):
+                    full_history[anomaly["severity"]] += 1
+            history.insert(0, {**current, "_created_at": now.isoformat()})
+
+    assert full_history[Severity.WARNING] > 100
+    assert weekday_aware[Severity.CRITICAL] == 0
+    assert weekday_aware[Severity.WARNING] <= 2
+    assert weekday_aware[Severity.INFO] <= 20

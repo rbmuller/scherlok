@@ -61,17 +61,13 @@ class AdaptiveBaseline:
         return (numeric_value - self.center) / self.scale
 
 
-def adaptive_baseline(
+def _metric_values(
     history: Iterable[Mapping[str, object]] | None,
     metric: str,
-) -> AdaptiveBaseline | None:
-    """Build a robust baseline from the latest valid historical values.
-
-    The baseline is unavailable until five finite numeric observations exist,
-    or when the historical metric has no usable variation.
-    """
+) -> list[float]:
+    """Extract up to ``ADAPTIVE_HISTORY_LIMIT`` finite numeric values for ``metric``."""
     if history is None:
-        return None
+        return []
 
     values: list[float] = []
     for profile in islice(history, ADAPTIVE_HISTORY_LIMIT):
@@ -86,7 +82,19 @@ def adaptive_baseline(
             continue
         if isfinite(numeric_value):
             values.append(numeric_value)
+    return values
 
+
+def adaptive_baseline(
+    history: Iterable[Mapping[str, object]] | None,
+    metric: str,
+) -> AdaptiveBaseline | None:
+    """Build a robust baseline from the latest valid historical values.
+
+    The baseline is unavailable until five finite numeric observations exist,
+    or when the historical metric has no usable variation.
+    """
+    values = _metric_values(history, metric)
     if len(values) < MIN_ADAPTIVE_SAMPLES:
         return None
 
@@ -97,3 +105,34 @@ def adaptive_baseline(
         return None
 
     return AdaptiveBaseline(center=center, scale=scale)
+
+
+def weekday_baseline_differs(
+    history: Sequence[Mapping[str, object]],
+    same_weekday: Sequence[Mapping[str, object]],
+    metric: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """True when ``same_weekday``'s median falls outside the other weekdays' baseline."""
+    weekday_values = _metric_values(same_weekday, metric)
+    if len(weekday_values) < MIN_ADAPTIVE_SAMPLES:
+        return False
+
+    target_weekday = (now or datetime.now(timezone.utc)).weekday()
+    other_weekdays = [
+        profile
+        for profile in history
+        if (taken := profile_created_at(profile)) is not None
+        and taken.weekday() != target_weekday
+    ]
+    weekday_median = float(median(weekday_values))
+    other_baseline = adaptive_baseline(other_weekdays, metric)
+    if other_baseline is not None:
+        score = other_baseline.score(weekday_median)
+        return score is not None and abs(score) > ADAPTIVE_SCORE_THRESHOLD
+
+    other_values = _metric_values(other_weekdays, metric)
+    if len(other_values) < MIN_ADAPTIVE_SAMPLES:
+        return False
+    return weekday_median != float(median(other_values))
