@@ -31,7 +31,15 @@ from scherlok.connectors.databricks import CATALOG_PARAM, DATABRICKS_SCHEME, SCH
 from scherlok.connectors.duckdb_url import SCHEMA_PATH_MARKER
 from scherlok.connectors.motherduck import motherduck_path
 from scherlok.connectors.postgres import DEFAULT_SCHEMA as POSTGRES_DEFAULT_SCHEMA
-from scherlok.detector.adaptive import ADAPTIVE_HISTORY_LIMIT, adaptive_baseline
+from scherlok.detector.adaptive import (
+    ADAPTIVE_HISTORY_LIMIT,
+    MIN_ADAPTIVE_SAMPLES,
+    WEEKDAY_HISTORY_LIMIT,
+    adaptive_baseline,
+    profile_created_at,
+    weekday_baseline_differs,
+    weekday_history,
+)
 from scherlok.detector.anomaly import detect_volume_anomalies
 from scherlok.detector.anomaly_types import FRESHNESS_CRITICAL, TABLE_EMPTY
 from scherlok.detector.cardinality import detect_cardinality_anomalies
@@ -299,7 +307,8 @@ def inspect_table(
         and not sampled
         and not skip_increments
     ):
-        until = datetime.now(timezone.utc) + INCREMENT_FUTURE_TOLERANCE
+        run_time = datetime.now(timezone.utc)
+        until = run_time + INCREMENT_FUTURE_TOLERANCE
         data_type = _column_type(columns, increment_col)
         watermark_type = _increment_watermark_profile_type(increment_col)
         stored_watermark_profile = store.get_latest_profile(table, watermark_type)
@@ -352,7 +361,7 @@ def inspect_table(
                             table,
                             INCREMENT_PROFILE,
                             days=None,
-                            limit=ADAPTIVE_HISTORY_LIMIT,
+                            limit=WEEKDAY_HISTORY_LIMIT,
                             since=approved_at,
                         )
                         matching_history = _matching_increment_history(
@@ -368,6 +377,7 @@ def inspect_table(
                                     stored_increment,
                                     matching_history,
                                     update_timestamp=is_increment_update_column(increment_col),
+                                    now=run_time,
                                 )
                             )
                     increment_watermarks[increment_col] = _increment_watermark_profile(
@@ -602,13 +612,31 @@ def _increment_anomalies(
     history: list[dict],
     *,
     update_timestamp: bool = False,
+    now: datetime | None = None,
 ) -> list[dict]:
     """Compare per-load aggregates with their prior median/MAD history."""
+    same_weekday = weekday_history(history, now=now)
+    has_weekday_bucket = len(same_weekday) >= MIN_ADAPTIVE_SAMPLES
+    use_weekday_bucket = has_weekday_bucket and weekday_baseline_differs(
+        history, same_weekday, ROW_COUNT, now=now
+    )
+    if use_weekday_bucket:
+        volume_history = same_weekday
+        volume_stored = max(
+            same_weekday,
+            key=lambda profile: (
+                profile_created_at(profile) or datetime.min.replace(tzinfo=timezone.utc)
+            ),
+        )
+    else:
+        volume_history = history
+        volume_stored = stored
+
     raw_anomalies = detect_volume_anomalies(
         table,
         current,
-        stored,
-        history=history,
+        volume_stored,
+        history=volume_history,
     )
     stored_columns = stored.get("columns", {})
     column_histories: dict[str, list[dict]] = {}
@@ -647,8 +675,9 @@ def _increment_anomalies(
         original_metric = anomaly.get("metric")
         if original_metric == METRIC_ROW_COUNT:
             metric = METRIC_INCREMENT_ROW_COUNT
-            history_for_metric = history
+            history_for_metric = volume_history
             history_key = ROW_COUNT
+            require_weekday_bucket = True
             hint = (
                 "The number of recently updated rows changed; check update activity and the run "
                 "schedule."
@@ -660,6 +689,7 @@ def _increment_anomalies(
             metric = METRIC_INCREMENT_NULL_RATE
             history_for_metric = column_histories.get(anomaly.get(COLUMN), [])
             history_key = METRIC_NULL_RATE
+            require_weekday_bucket = False
             hint = (
                 "The NULL rate among recently updated rows changed; check updates to this field."
                 if update_timestamp
@@ -670,6 +700,7 @@ def _increment_anomalies(
             metric = METRIC_INCREMENT_MEAN
             history_for_metric = column_histories.get(anomaly.get(COLUMN), [])
             history_key = STAT_MEAN
+            require_weekday_bucket = False
             hint = "A numeric mean in this load changed; check source values and conversions."
             if update_timestamp:
                 hint = "A numeric mean among recently updated rows changed; check update values."
@@ -677,7 +708,11 @@ def _increment_anomalies(
             anomalies.append(anomaly)
             continue
 
-        capped = update_timestamp or adaptive_baseline(history_for_metric, history_key) is None
+        capped = (
+            update_timestamp
+            or (require_weekday_bucket and not has_weekday_bucket)
+            or adaptive_baseline(history_for_metric, history_key) is None
+        )
         increment_label = "Update-time" if update_timestamp else "New-row"
         adjusted = {
             **anomaly,

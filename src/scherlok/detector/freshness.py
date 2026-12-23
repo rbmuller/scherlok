@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
+from scherlok.detector.adaptive import PROFILE_CREATED_AT, profile_created_at
 from scherlok.detector.anomaly_types import FRESHNESS_CRITICAL, FRESHNESS_STALE
 from scherlok.detector.fields import METRIC_HOURS_SINCE_UPDATE, make_anomaly
 from scherlok.detector.severity import Severity
@@ -39,8 +40,8 @@ def _scheduled_age(
     center = (now.weekday(), now.hour)
     samples: dict[tuple[int, int], dict[object, float]] = {hour: {} for hour in hours}
     weeks: dict[tuple[int, int], set[tuple[int, int]]] = {hour: set() for hour in hours}
-    for profile in sorted(history, key=lambda item: str(item.get("_created_at") or "")):
-        taken = as_utc_datetime(profile.get("_created_at"))
+    for profile in sorted(history, key=lambda item: str(item.get(PROFILE_CREATED_AT) or "")):
+        taken = profile_created_at(profile)
         updated = as_utc_datetime(profile.get(LAST_MODIFIED))
         age = profile.get(HOURS_SINCE_UPDATE)
         if (
