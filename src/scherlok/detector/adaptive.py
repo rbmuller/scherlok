@@ -1,16 +1,44 @@
 """Robust statistics for adaptive anomaly baselines."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from itertools import islice
 from math import isfinite
 from numbers import Number
 from statistics import median
+from typing import TypeVar
+
+from scherlok.profiler.freshness import as_utc_datetime
 
 ADAPTIVE_HISTORY_LIMIT = 30
+DAYS_PER_WEEK = 7
+WEEKDAY_HISTORY_LIMIT = ADAPTIVE_HISTORY_LIMIT * DAYS_PER_WEEK
 MIN_ADAPTIVE_SAMPLES = 5
 ADAPTIVE_SCORE_THRESHOLD = 3.0
 MAD_NORMALIZATION = 0.6745
+PROFILE_CREATED_AT = "_created_at"
+
+_ProfileT = TypeVar("_ProfileT", bound=Mapping[str, object])
+
+
+def profile_created_at(profile: Mapping[str, object]) -> datetime | None:
+    """Return a profile's UTC ``_created_at`` timestamp, or None when absent or invalid."""
+    return as_utc_datetime(profile.get(PROFILE_CREATED_AT))
+
+
+def weekday_history(
+    history: Sequence[_ProfileT],
+    now: datetime | None = None,
+) -> list[_ProfileT]:
+    """Return history profiles recorded on the same UTC weekday as ``now``."""
+    target_weekday = (now or datetime.now(timezone.utc)).weekday()
+    return [
+        profile
+        for profile in history
+        if (taken := profile_created_at(profile)) is not None
+        and taken.weekday() == target_weekday
+    ]
 
 
 @dataclass(frozen=True)
